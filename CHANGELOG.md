@@ -15,6 +15,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **`--insecure` warns, and does not touch the token cache.** The flag and
+  `TPI_INSECURE` turn verification off for every host. tpi now says so on
+  stderr, once per run, and it neither reads nor writes the saved login token
+  while verification is off. A failure to write the cache, on a verified run,
+  is reported on stderr so `--json` stays valid.
+
 ### Security
 
 - **`serde_json` 1.0.157, from 1.0.154.** Three advisories against the

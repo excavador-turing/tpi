@@ -111,7 +111,12 @@ impl LegacyHandler {
                 )
             })
             .unwrap_or("TPI".to_string());
-        let request = Request::new(host.clone(), version, creds, &user_agent)?;
+        let mut request = Request::new(host.clone(), version, creds, &user_agent)?;
+        // `--insecure`, and the localhost build's loopback exception. Either
+        // way the peer is not authenticated, so a cached token stays put.
+        if tls_verify::skip_verification(&host, args.insecure, cfg!(feature = "localhost")) {
+            request.skip_token_cache();
+        }
         let (client, tls_report) = Self::create_client(version, &host, args)?;
 
         Ok(Self {
