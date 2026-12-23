@@ -17,6 +17,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- **Server text is stripped of terminal control characters before it is
+  printed.** A BMC can put an escape sequence in a file name, a reason, a
+  power value or an error body. tpi now drops C0 controls other than tab, LF
+  and CR, and drops DEL and C1, on the way to the terminal. The UART byte
+  stream is unchanged.
+
+### Security
+
 - **`serde_json` 1.0.157, from 1.0.154.** Three advisories against the
   older version: deserializing a `RawValue` from a `Map` skipped JSON
   validation

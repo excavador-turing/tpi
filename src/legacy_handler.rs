@@ -19,6 +19,7 @@ use crate::cli::{
 use crate::cli::{FlashArgs, UsbCmd};
 use crate::fork_cmd;
 use crate::request::Request;
+use crate::sanitize::strip_controls;
 use crate::tls_verify;
 use anyhow::{bail, ensure, Context};
 use indicatif::{HumanBytes, ProgressBar, ProgressState, ProgressStyle};
@@ -46,6 +47,8 @@ pub struct LegacyHandler {
     request: Request,
     client: Client,
     response_printer: Option<ResponsePrinter>,
+    /// `uart get` is the node's own bytes. `--json` keeps those bytes too.
+    passthrough: bool,
     json: bool,
     skip_request: bool,
     version: ApiVersion,
@@ -118,6 +121,7 @@ impl LegacyHandler {
             request,
             client,
             response_printer: None,
+            passthrough: false,
             json,
             skip_request: false,
             version,
@@ -264,6 +268,13 @@ impl LegacyHandler {
         };
 
         if self.json {
+            // `uart get --json` is still the byte stream, escaped only as JSON
+            // requires. Every other command's text is stripped first.
+            let body = if self.passthrough {
+                body
+            } else {
+                crate::sanitize::json(body)
+            };
             println!("{body}");
             return Ok(0);
         }
@@ -279,13 +290,13 @@ impl LegacyHandler {
                 let default_print = || {
                     // In this case there is no printer set, fallback on
                     // printing the http response body as text.
-                    println!("{}", extracted);
+                    println!("{}", strip_controls(&extracted.to_string()));
                 };
 
                 self.response_printer.map_or_else(default_print, |f| {
                     if let Err(e) = f(extracted) {
                         default_print();
-                        println!("{}", e);
+                        println!("{}", strip_controls(&e.to_string()));
                     }
                 });
             })
@@ -310,6 +321,7 @@ impl LegacyHandler {
                 .append_pair("type", "uart")
                 .append_pair("node", &(args.node - 1).to_string());
             self.response_printer = Some(uart_printer);
+            self.passthrough = true;
         } else {
             ensure!(
                 args.cmd.is_some(),
@@ -481,7 +493,7 @@ impl LegacyHandler {
         if !status.is_success() {
             if let Ok(json) = &json_res {
                 if let Some(err) = json.get("response") {
-                    println!("Error: {}", err);
+                    println!("Error: {}", strip_controls(&err.to_string()));
                 }
             }
             bail!("Failed to begin flashing: {}", status);
@@ -860,7 +872,7 @@ fn print_power_status_nodes(map: &serde_json::Value) -> anyhow::Result<()> {
             "0" => "off",
             other => other,
         };
-        println!("{}: {}", key, status);
+        println!("{}: {}", strip_controls(key), strip_controls(status));
     }
 
     Ok(())
@@ -868,7 +880,7 @@ fn print_power_status_nodes(map: &serde_json::Value) -> anyhow::Result<()> {
 
 fn result_printer(result: &serde_json::Value) -> anyhow::Result<()> {
     let res = get_json_str(result, "result");
-    println!("{}", res);
+    println!("{}", strip_controls(res));
     Ok(())
 }
 
@@ -883,7 +895,11 @@ fn info_printer(map: &serde_json::Value) -> anyhow::Result<()> {
 
     println!("|{:-^15}|{:-^28}|", "key", "value");
     for (key, value) in results {
-        println!(" {:<15}: {}", key, value.as_str().expect("API error"));
+        println!(
+            " {:<15}: {}",
+            strip_controls(key),
+            strip_controls(value.as_str().expect("API error"))
+        );
     }
     println!("|{:-^15}|{:-^28}|", "", "");
     Ok(())
@@ -896,9 +912,9 @@ fn print_usb_status(map: &serde_json::Value) -> anyhow::Result<()> {
         .as_array()
         .context("API error")?[0];
 
-    let node = get_json_str(results, "node").to_lowercase();
-    let mode = get_json_str(results, "mode").to_lowercase();
-    let route = get_json_str(results, "route").to_lowercase();
+    let node = strip_controls(&get_json_str(results, "node").to_lowercase()).into_owned();
+    let mode = strip_controls(&get_json_str(results, "mode").to_lowercase()).into_owned();
+    let route = strip_controls(&get_json_str(results, "route").to_lowercase()).into_owned();
 
     println!("{:^12}-->{:^12}", "USB Host", "USB Device");
 
@@ -914,6 +930,8 @@ fn print_usb_status(map: &serde_json::Value) -> anyhow::Result<()> {
 }
 
 fn uart_printer(map: &serde_json::Value) -> anyhow::Result<()> {
+    // Not `strip_controls`. This is the node's byte stream, and a control
+    // byte here is data, not a label the BMC invented.
     let data = get_json_str(map, "uart");
 
     print!("{data}");
@@ -923,7 +941,7 @@ fn uart_printer(map: &serde_json::Value) -> anyhow::Result<()> {
 
 fn cooling_printer(map: &serde_json::Value) -> anyhow::Result<()> {
     if map.get("result").and_then(|r| r.as_str()).is_some() {
-        println!("{}", get_json_str(map, "result"));
+        println!("{}", strip_controls(get_json_str(map, "result")));
         return Ok(());
     }
 
@@ -955,7 +973,10 @@ fn cooling_printer(map: &serde_json::Value) -> anyhow::Result<()> {
             };
             println!(
                 "|{:<15}|{:>7}|{:>11}|{:>10}|",
-                name, speed, max_speed, governor
+                strip_controls(name),
+                speed,
+                max_speed,
+                governor
             );
         }
     }
@@ -1010,7 +1031,7 @@ fn read_flash_status(
 ) -> anyhow::Result<FlashProgress> {
     if !status.is_success() {
         if let Some(err) = json.get("response") {
-            println!("Error: {err}");
+            println!("Error: {}", strip_controls(&err.to_string()));
         }
         bail!("Failed to get flashing progress: {status}");
     }
