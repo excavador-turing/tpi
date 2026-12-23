@@ -329,7 +329,7 @@ fn token_file(host: &str, ver: ApiVersion) -> Option<PathBuf> {
 }
 
 fn token_file_at(root: &Path, key: &str) -> PathBuf {
-    root.join("tpi").join("tokens").join(hex::encode(key))
+    crate::cache::cache_path(root, "tokens", key)
 }
 
 async fn request_token(
@@ -464,9 +464,7 @@ mod tests {
 
     #[test]
     fn a_cached_token_is_mode_0600_in_a_directory_mode_0700() {
-        let root = std::env::temp_dir().join(format!("tpi-token-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir(&root).unwrap();
+        let root = crate::cache::scratch("token");
         let key = token_endpoint("board.local", ApiVersion::V1_1);
         cache_token_at(&root, &key, "secret").unwrap();
         let path = token_file_at(&root, &key);
@@ -504,8 +502,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_link_at_the_token_path_is_replaced_and_not_written_through() {
-        let root = std::env::temp_dir().join(format!("tpi-token-link-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let root = crate::cache::scratch("token-link");
         let key = token_endpoint("board.local", ApiVersion::V1_1);
         cache_token_at(&root, &key, "first").unwrap();
         let path = token_file_at(&root, &key);
@@ -610,9 +607,7 @@ mod tests {
 
     #[test]
     fn a_missing_or_empty_local_token_file_means_the_normal_login() {
-        let dir = std::env::temp_dir().join(format!("tpi-local-token-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir(&dir).unwrap();
+        let dir = crate::cache::scratch("local-token");
         let path = dir.join("local-token");
         assert_eq!(read_local_token(&path), None);
         std::fs::write(&path, "\n").unwrap();

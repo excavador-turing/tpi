@@ -19,7 +19,7 @@
 //! sentence instead of `Invalid \`type\` parameter`), and several then make
 //! a second call or assemble a table from a list.
 
-use std::io::{IsTerminal, Write};
+use std::io::{BufRead, IsTerminal, Write};
 
 use anyhow::{bail, Context, Result};
 use clap::ValueEnum;
@@ -60,6 +60,36 @@ async fn gate(request: &Request, client: &Client, command: &str, since: &str) ->
 fn emit_json<T: serde::Serialize>(value: &T) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
+}
+
+/// `--json`: print the value and leave the command. The caller returns it.
+fn printed_json(value: &impl serde::Serialize) -> Result<u8> {
+    emit_json(value)?;
+    Ok(0)
+}
+
+/// The y/N prompt. Prints `summary`, refuses a non-interactive stdin with
+/// `refusal`, and returns whether the answer was yes.
+fn confirm(summary: &str, refusal: &str) -> Result<bool> {
+    let interactive = std::io::stdin().is_terminal();
+    confirm_on(summary, refusal, interactive, &mut std::io::stdin().lock())
+}
+
+fn confirm_on(
+    summary: &str,
+    refusal: &str,
+    interactive: bool,
+    input: &mut impl BufRead,
+) -> Result<bool> {
+    println!("{summary}");
+    if !interactive {
+        bail!("{refusal}");
+    }
+    print!("continue? [y/N] ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    input.read_line(&mut answer)?;
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
 }
 
 pub async fn list(request: &Request, client: &Client, args: &ListArgs, json: bool) -> Result<u8> {
@@ -451,21 +481,15 @@ pub async fn install(
         )
     };
 
-    if !args.yes && !json {
-        println!("{summary}");
-
-        if !std::io::stdin().is_terminal() {
-            bail!("refusing to install without confirmation; pass --yes for a non-interactive run");
-        }
-
-        print!("continue? [y/N] ");
-        std::io::stdout().flush()?;
-        let mut answer = String::new();
-        std::io::stdin().read_line(&mut answer)?;
-        if !matches!(answer.trim(), "y" | "Y" | "yes") {
-            println!("cancelled");
-            return Ok(0);
-        }
+    if !args.yes
+        && !json
+        && !confirm(
+            &summary,
+            "refusing to install without confirmation; pass --yes for a non-interactive run",
+        )?
+    {
+        println!("cancelled");
+        return Ok(0);
     }
 
     let response = fork::set(
@@ -478,7 +502,7 @@ pub async fn install(
     )
     .await?;
     if json {
-        return emit_json(&response).map(|_| 0);
+        return printed_json(&response);
     }
 
     // The transfer endpoint answers with a handle and writes in the
@@ -516,7 +540,7 @@ pub async fn unstage(request: &Request, client: &Client, json: bool) -> Result<u
     let after = fork::set(request, client, &[("type", "firmware_unstage")]).await?;
 
     if json {
-        return emit_json(&after).map(|_| 0);
+        return printed_json(&after);
     }
 
     if after
@@ -629,7 +653,7 @@ pub async fn sources(
     match cmd {
         SourcesCmd::List => {
             if json {
-                return emit_json(&current).map(|_| 0);
+                return printed_json(&current);
             }
             print_sources(&current);
             return Ok(0);
@@ -655,7 +679,7 @@ pub async fn sources(
     .await?;
 
     if json {
-        return emit_json(&response).map(|_| 0);
+        return printed_json(&response);
     }
 
     print_sources(&current);
@@ -720,15 +744,14 @@ pub async fn about(request: &Request, client: &Client, json: bool) -> Result<u8>
     let about = fork::about(request, client).await?;
 
     if json {
-        return emit_json(&serde_json::json!({
+        return printed_json(&serde_json::json!({
             "hostname": about.hostname,
             "board_model": about.board_model,
             "firmware": about.version,
             "buildroot": about.buildroot,
             "bmcd": about.bmcd_version,
             "kernel": about.kernel,
-        }))
-        .map(|_| 0);
+        }));
     }
 
     let row = |k: &str, v: &str| {
@@ -752,7 +775,7 @@ pub async fn thermal(request: &Request, client: &Client, json: bool) -> Result<u
     let value = fork::get(request, client, &[("type", "thermal")]).await?;
 
     if json {
-        return emit_json(&value).map(|_| 0);
+        return printed_json(&value);
     }
 
     // `{"sensors":[…],"cooling":[…]}`. This used to expect an array of
@@ -861,7 +884,7 @@ pub async fn hostname_cmd(
     let Some(name) = args.name.as_deref() else {
         let value = fork::get(request, client, &[("type", "hostname")]).await?;
         if json {
-            return emit_json(&value).map(|_| 0);
+            return printed_json(&value);
         }
         let live = value.get("hostname").and_then(|v| v.as_str());
         let next = value.get("on_next_boot").and_then(|v| v.as_str());
@@ -879,7 +902,7 @@ pub async fn hostname_cmd(
 
     let value = fork::set(request, client, &[("type", "hostname"), ("name", name)]).await?;
     if json {
-        return emit_json(&value).map(|_| 0);
+        return printed_json(&value);
     }
 
     // This used to warn that the rename split the board's metrics history.
@@ -909,7 +932,7 @@ pub async fn ntp_cmd(
         let joined = servers.join(",");
         let value = fork::set(request, client, &[("type", "ntp"), ("servers", &joined)]).await?;
         if json {
-            return emit_json(&value).map(|_| 0);
+            return printed_json(&value);
         }
         if servers.is_empty() {
             println!("cleared; the board is back to the pool its image ships with");
@@ -925,7 +948,7 @@ pub async fn ntp_cmd(
 
     let value = fork::get(request, client, &[("type", "ntp")]).await?;
     if json {
-        return emit_json(&value).map(|_| 0);
+        return printed_json(&value);
     }
 
     // A saved list that is never read is the one failure this cannot show by
@@ -1062,6 +1085,8 @@ pub async fn address_cmd(
     cmd: &AddressCmd,
     json: bool,
 ) -> Result<u8> {
+    // The version gate stays on address. The switch command does not call it:
+    // a board without that path answers the request itself.
     gate(request, client, "network address", SINCE_ADDRESS).await?;
     const PATH: &str = "network/address";
 
@@ -1107,7 +1132,7 @@ pub async fn address_cmd(
     };
 
     if json {
-        return emit_json(&value).map(|_| 0);
+        return printed_json(&value);
     }
     match cmd {
         AddressCmd::Apply(_) => print_address_pending(&value),
@@ -1276,15 +1301,11 @@ pub async fn config_cmd(
                     .get("exported_at")
                     .and_then(|v| v.as_str())
                     .unwrap_or("an unknown time");
-                println!("applying the settings exported from {from} at {at}");
-                if !std::io::stdin().is_terminal() {
-                    bail!("refusing to import without confirmation; pass --yes for a non-interactive run");
-                }
-                print!("continue? [y/N] ");
-                std::io::stdout().flush()?;
-                let mut answer = String::new();
-                std::io::stdin().read_line(&mut answer)?;
-                if !matches!(answer.trim(), "y" | "Y" | "yes") {
+                let summary = format!("applying the settings exported from {from} at {at}");
+                if !confirm(
+                    &summary,
+                    "refusing to import without confirmation; pass --yes for a non-interactive run",
+                )? {
                     println!("cancelled");
                     return Ok(0);
                 }
@@ -1297,7 +1318,7 @@ pub async fn config_cmd(
             )
             .await?;
             if json {
-                return emit_json(&value).map(|_| 0);
+                return printed_json(&value);
             }
 
             // Per field, because the import is not transactional and a single
@@ -1334,7 +1355,7 @@ pub async fn health(request: &Request, client: &Client, json: bool) -> Result<u8
     let value = fork::get(request, client, &[("type", "health")]).await?;
 
     if json {
-        return emit_json(&value).map(|_| 0);
+        return printed_json(&value);
     }
 
     let row = |label: &str, v: Option<String>| {
@@ -1443,7 +1464,7 @@ pub async fn sdcard(
     let value = fork::get(request, client, &params).await?;
 
     if json {
-        return emit_json(&value).map(|_| 0);
+        return printed_json(&value);
     }
 
     let Some(entries) = value.as_array() else {
@@ -1848,7 +1869,7 @@ pub async fn tls_cmd(request: &Request, client: &Client, cmd: &TlsCmd, json: boo
     };
 
     if json {
-        return emit_json(&value).map(|_| 0);
+        return printed_json(&value);
     }
 
     let s = |k: &str| value.get(k).and_then(serde_json::Value::as_str);
@@ -2095,6 +2116,8 @@ pub async fn switch_cmd(
     cmd: &SwitchCmd,
     json: bool,
 ) -> Result<u8> {
+    // No version gate, unlike `network address`. These path calls rely on the
+    // board's answer: an older daemon says it has no such path.
     const PATH: &str = "network/switch";
 
     let value = match cmd {
@@ -2151,7 +2174,7 @@ pub async fn switch_cmd(
     };
 
     if json {
-        return emit_json(&value).map(|_| 0);
+        return printed_json(&value);
     }
 
     // `show --table` prints one thing: the running document, ready to be
@@ -2161,7 +2184,7 @@ pub async fn switch_cmd(
     // twice is one people stop using.
     if let SwitchCmd::Show(args) = cmd {
         if args.table {
-            return emit_json(running_document(&value)?).map(|_| 0);
+            return printed_json(&running_document(&value)?);
         }
     }
 
@@ -2639,8 +2662,7 @@ mod switch_tests {
 
     #[test]
     fn replace_hand_written_goes_into_a_table_too() {
-        let dir = std::env::temp_dir().join(format!("tpi-switch-rhw-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::cache::scratch("switch-rhw");
         let path = dir.join("doc.json");
         std::fs::write(&path, br#"{"vlan_filtering":false,"ports":{}}"#).unwrap();
 
@@ -2816,8 +2838,7 @@ mod switch_tests {
 
     #[test]
     fn a_table_that_is_not_a_document_names_the_file() {
-        let dir = std::env::temp_dir().join(format!("tpi-switch-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::cache::scratch("switch");
         let path = dir.join("bad.json");
         std::fs::write(&path, b"{ not json").unwrap();
 
@@ -2908,5 +2929,29 @@ mod unstage_tests {
             unstage_summary(&before, &after),
             "unstaged v2.57.0; the next boot starts the running firmware"
         );
+    }
+}
+
+#[cfg(test)]
+mod shared_command_tests {
+    use super::{confirm_on, printed_json};
+
+    #[test]
+    fn confirm_takes_y_refuses_n_and_a_non_interactive_stdin() {
+        let mut yes = std::io::Cursor::new("y\n");
+        assert!(confirm_on("install", "refusing", true, &mut yes).unwrap());
+
+        let mut no = std::io::Cursor::new("n\n");
+        assert!(!confirm_on("install", "refusing", true, &mut no).unwrap());
+
+        let mut closed = std::io::Cursor::new("y\n");
+        let error = confirm_on("install", "refusing to install", false, &mut closed).unwrap_err();
+        assert_eq!(format!("{error}"), "refusing to install");
+        assert_eq!(closed.position(), 0);
+    }
+
+    #[test]
+    fn printed_json_returns_zero() {
+        assert_eq!(printed_json(&serde_json::json!({"a": 1})).unwrap(), 0);
     }
 }

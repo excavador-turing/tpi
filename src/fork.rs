@@ -281,21 +281,19 @@ pub fn require(about: &About, command: &str, since: &str) -> Result<()> {
     Ok(())
 }
 
-/// One GET against the legacy API, returning the `response` payload.
-///
-/// Every fork endpoint is a GET with `opt` and `type`, so this is the whole
-/// transport. `Request::send` consumes itself, which is why each call builds
-/// a fresh one rather than reusing the handler's.
-pub async fn get(
+/// One legacy call. `opt` is `get` or `set`; the pairs are the rest of the
+/// query. `Request::send` consumes itself, so each call builds a fresh one.
+pub async fn call(
     request: &Request,
     client: &Client,
+    opt: &str,
     pairs: &[(&str, &str)],
 ) -> Result<serde_json::Value> {
     let mut req = request.to_get()?;
     {
         let url = req.url_mut();
         let mut q = url.query_pairs_mut();
-        q.append_pair("opt", "get");
+        q.append_pair("opt", opt);
         for (k, v) in pairs {
             q.append_pair(k, v);
         }
@@ -304,23 +302,22 @@ pub async fn get(
     unwrap(req, client, label_of(pairs), None).await
 }
 
+/// One GET against the legacy API, returning the `response` payload.
+pub async fn get(
+    request: &Request,
+    client: &Client,
+    pairs: &[(&str, &str)],
+) -> Result<serde_json::Value> {
+    call(request, client, "get", pairs).await
+}
+
 /// One `opt=set` against the legacy API.
 pub async fn set(
     request: &Request,
     client: &Client,
     pairs: &[(&str, &str)],
 ) -> Result<serde_json::Value> {
-    let mut req = request.to_get()?;
-    {
-        let url = req.url_mut();
-        let mut q = url.query_pairs_mut();
-        q.append_pair("opt", "set");
-        for (k, v) in pairs {
-            q.append_pair(k, v);
-        }
-    }
-
-    unwrap(req, client, label_of(pairs), None).await
+    call(request, client, "set", pairs).await
 }
 
 /// What to call this request when it fails. The legacy API names its
@@ -741,5 +738,81 @@ mod tests {
     #[test]
     fn a_json_refusal_is_not_an_absent_endpoint() {
         assert!(!endpoint_is_absent(reqwest::StatusCode::BAD_REQUEST, true));
+    }
+
+    /// `opt` and the pairs are the query. A set is posted; the wrapper's
+    /// `result` is what comes back.
+    #[tokio::test]
+    async fn call_sends_opt_and_the_pairs_and_returns_the_result() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::sync::{Arc, Mutex};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut length = 0usize;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = header.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                }
+                let mut body = vec![0u8; length];
+                reader.read_exact(&mut body).unwrap();
+                let line = line.trim().to_owned();
+                let payload = if line.contains("/authenticate") {
+                    r#"{"id":"token"}"#
+                } else {
+                    r#"{"response":[{"result":"ok"}]}"#
+                };
+                log.lock().unwrap().push(line);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+            }
+        });
+
+        let request = Request::new(
+            host,
+            crate::cli::ApiVersion::V1,
+            (Some("root".into()), Some("secret".into())),
+            "test",
+        )
+        .unwrap();
+        // `Client::new` needs a provider even for plain HTTP. The binary
+        // installs ring before it builds a client; this test does the same.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let value = call(
+            &request,
+            &Client::new(),
+            "set",
+            &[("type", "power"), ("node1", "1")],
+        )
+        .await
+        .unwrap();
+        assert_eq!(value, serde_json::json!("ok"));
+        let calls = seen.lock().unwrap().clone();
+        assert_eq!(
+            calls
+                .iter()
+                .find(|line| line.contains("opt=set"))
+                .map(String::as_str),
+            Some("POST /api/bmc?opt=set&type=power&node1=1 HTTP/1.1")
+        );
     }
 }
