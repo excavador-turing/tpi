@@ -57,6 +57,7 @@ impl LegacyHandler {
         version: ApiVersion,
         host: &str,
         args: &Cli,
+        user_agent: &str,
     ) -> anyhow::Result<(Client, Option<Arc<tls_verify::Report>>)> {
         // reqwest 0.13 no longer selects a rustls crypto provider. Ring is
         // the provider the 0.12 rustls backend used, and it cross-compiles
@@ -67,10 +68,13 @@ impl LegacyHandler {
             if args.pin.is_some() {
                 eprintln!("Warning: --pin (or TPI_PIN) has no effect over http, and nothing is remembered");
             }
-            return Ok((Client::new(), None));
+            // The default header covers login and the v1 upload, which post
+            // with the client directly and never see `Request::new`.
+            return Ok((Client::builder().user_agent(user_agent).build()?, None));
         }
 
         let builder = ClientBuilder::new()
+            .user_agent(user_agent)
             .gzip(true)
             .http1_only()
             .https_only(true);
@@ -112,7 +116,7 @@ impl LegacyHandler {
             })
             .unwrap_or("TPI".to_string());
         let request = Request::new(host.clone(), version, creds, &user_agent)?;
-        let (client, tls_report) = Self::create_client(version, &host, args)?;
+        let (client, tls_report) = Self::create_client(version, &host, args, &user_agent)?;
 
         Ok(Self {
             request,
@@ -600,12 +604,17 @@ impl LegacyHandler {
             .mime_str("application/octet-stream")?
             .file_name(file_name);
         let form = reqwest::multipart::Form::new().part("file", part);
-        self.client
+        let response = self
+            .client
             .post(self.request.url().clone())
             .multipart(form)
             .send()
             .await?;
-        Ok(())
+        // The response used to be dropped, so a refused upload exited 0.
+        require_upload_success(
+            response.status(),
+            &response.text().await.unwrap_or_default(),
+        )
     }
 
     async fn handle_file_upload_v1_1(&self, file: File, file_size: u64) -> anyhow::Result<()> {
@@ -985,6 +994,15 @@ fn build_spinner() -> ProgressBar {
     pb
 }
 
+/// A v1 upload that the board refused is a failed command, not a success
+/// that happens to have printed nothing.
+fn require_upload_success(status: reqwest::StatusCode, body: &str) -> anyhow::Result<()> {
+    if status.is_success() {
+        return Ok(());
+    }
+    bail!("could not upload the file: {status}: {body}")
+}
+
 fn get_json_str<'m>(map: &'m serde_json::Value, key: &str) -> &'m str {
     map.get(key)
         .unwrap_or_else(|| panic!("API error: expected `{}` key", key))
@@ -1043,8 +1061,52 @@ fn get_json_num(map: &serde_json::Value, key: &str) -> u64 {
 
 #[cfg(test)]
 mod flash_status_tests {
-    use super::{read_flash_status, FlashProgress};
+    use super::{read_flash_status, require_upload_success, FlashProgress, LegacyHandler};
+    use crate::cli::{ApiVersion, Cli};
+    use clap::Parser;
     use reqwest::StatusCode;
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn a_refused_v1_upload_is_an_error() {
+        assert!(require_upload_success(StatusCode::OK, "").is_ok());
+        let err = require_upload_success(StatusCode::FORBIDDEN, "no").unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("403"), "{text}");
+        assert!(text.contains("no"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn the_client_sends_the_user_agent_it_was_given() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(String::new()));
+        let recorded = seen.clone();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            *recorded.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = stream.write_all(
+                b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            );
+        });
+
+        let args = Cli::try_parse_from(["tpi", "-a", "v1", "info"]).unwrap();
+        let (client, _) =
+            LegacyHandler::create_client(ApiVersion::V1, "127.0.0.1", &args, "TPI (test)").unwrap();
+        client
+            .get(format!("http://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .unwrap();
+        let text = seen.lock().unwrap().clone();
+        assert!(
+            text.to_ascii_lowercase().contains("user-agent: tpi (test)"),
+            "{text}"
+        );
+    }
 
     #[test]
     fn a_reported_flash_error_is_a_failure() {
