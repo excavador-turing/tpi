@@ -32,6 +32,8 @@ pub struct Request {
     host: String,
     ver: ApiVersion,
     creds: (Option<String>, Option<String>),
+    /// `-a v1` is plain HTTP. Login stays refused until the operator sets this.
+    allow_cleartext: bool,
     inner: reqwest::Request,
     multipart: Option<Form>,
 }
@@ -53,9 +55,15 @@ impl Request {
             host,
             ver,
             creds,
+            allow_cleartext: false,
             inner,
             multipart: None,
         })
+    }
+
+    /// The operator passed `--allow-cleartext-auth` and accepts a v1 login.
+    pub fn allow_cleartext_auth(&mut self) {
+        self.allow_cleartext = true;
     }
 
     /// A fresh GET against the same host and credentials.
@@ -74,6 +82,7 @@ impl Request {
             host: self.host.clone(),
             ver: self.ver,
             creds: self.creds.clone(),
+            allow_cleartext: self.allow_cleartext,
             inner,
             multipart: None,
         })
@@ -87,6 +96,7 @@ impl Request {
             host: self.host.clone(),
             ver: self.ver,
             creds: self.creds.clone(),
+            allow_cleartext: self.allow_cleartext,
             inner,
             multipart: None,
         })
@@ -130,6 +140,7 @@ impl Request {
             host: self.host.clone(),
             ver: self.ver,
             creds: self.creds.clone(),
+            allow_cleartext: self.allow_cleartext,
             inner,
             multipart: None,
         })
@@ -194,7 +205,14 @@ impl Request {
     async fn get_bearer_token(&mut self, client: &Client) -> Result<String> {
         // If either credentials are supplied, use them
         if self.creds.0.is_some() || self.creds.1.is_some() {
-            return request_token(&self.host, self.ver, &self.creds, client).await;
+            return request_token(
+                &self.host,
+                self.ver,
+                &self.creds,
+                client,
+                self.allow_cleartext,
+            )
+            .await;
         }
 
         // Else, try retrieving cached token from a file. A token is never
@@ -205,7 +223,14 @@ impl Request {
         }
 
         // If it doesn't exist, ask on an interactive prompt
-        request_token(&self.host, self.ver, &self.creds, client).await
+        request_token(
+            &self.host,
+            self.ver,
+            &self.creds,
+            client,
+            self.allow_cleartext,
+        )
+        .await
     }
 
     pub fn url(&self) -> &Url {
@@ -226,6 +251,7 @@ impl Request {
             host: self.host.clone(),
             ver: self.ver,
             creds: self.creds.clone(),
+            allow_cleartext: self.allow_cleartext,
             inner,
             multipart: None,
         }
@@ -337,7 +363,13 @@ async fn request_token(
     ver: ApiVersion,
     creds: &(Option<String>, Option<String>),
     client: &Client,
+    allow_cleartext: bool,
 ) -> Result<String> {
+    // Before the prompt and before the POST. A refusal that still asked for
+    // the password, or still sent it, would miss the point.
+    cleartext_login_gate(ver, allow_cleartext)?;
+    warn_cleartext_login(ver, allow_cleartext);
+
     let mut auth_url = url_from_host(host, ver.scheme())?;
 
     auth_url
@@ -395,6 +427,32 @@ async fn request_token(
     }
 }
 
+/// `-a v1` posts `{username, password}` to `http`. Refuse unless the
+/// operator set `--allow-cleartext-auth`. v1.1 is HTTPS and is not asked.
+fn cleartext_login_gate(ver: ApiVersion, allow: bool) -> Result<()> {
+    if ver != ApiVersion::V1 || allow {
+        return Ok(());
+    }
+    bail!(
+        "-a v1 would send the username and password over plain HTTP. \
+         Pass --allow-cleartext-auth to do that anyway."
+    )
+}
+
+/// Once per process, and only after the operator opted in. A retry of the
+/// same login must not print it again.
+fn warn_cleartext_login(ver: ApiVersion, allow: bool) {
+    if ver != ApiVersion::V1 || !allow {
+        return;
+    }
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if WARNED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    eprintln!("warning: -a v1 sends the username and password over plain HTTP");
+}
+
 fn get_param(results: &serde_json::Value, key: &str) -> String {
     results
         .get(key)
@@ -443,6 +501,23 @@ fn cache_token_at(root: &Path, key: &str, token: &str) -> Result<()> {
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
+
+    #[test]
+    fn v1_refuses_a_login_unless_the_operator_opts_in() {
+        let err = cleartext_login_gate(ApiVersion::V1, false).unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("--allow-cleartext-auth"),
+            "the error has to name the flag: {text}"
+        );
+        assert!(
+            text.contains("plain HTTP"),
+            "the error has to say why: {text}"
+        );
+        assert!(cleartext_login_gate(ApiVersion::V1, true).is_ok());
+        assert!(cleartext_login_gate(ApiVersion::V1_1, false).is_ok());
+        assert!(cleartext_login_gate(ApiVersion::V1_1, true).is_ok());
+    }
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
@@ -625,6 +700,9 @@ mod tests {
     /// An older bmcd: `opt=set` on POST is 405, on GET it runs. Every
     /// request line is recorded; each response closes its connection.
     fn old_board() -> (String, Arc<Mutex<Vec<String>>>) {
+        // `Client::new` needs a rustls provider. The command installs one;
+        // these tests build the client themselves.
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let host = listener.local_addr().unwrap().to_string();
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -674,6 +752,7 @@ mod tests {
         let (host, seen) = old_board();
         let creds = (Some("root".to_owned()), Some("secret".to_owned()));
         let mut request = Request::new(host, ApiVersion::V1, creds, "test").unwrap();
+        request.allow_cleartext_auth();
         request
             .url_mut()
             .query_pairs_mut()
@@ -703,6 +782,7 @@ mod tests {
         let (host, seen) = old_board();
         let creds = (Some("root".to_owned()), Some("secret".to_owned()));
         let mut request = Request::new(host, ApiVersion::V1, creds, "test").unwrap();
+        request.allow_cleartext_auth();
         request
             .url_mut()
             .query_pairs_mut()
@@ -718,5 +798,47 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(calls, ["GET /api/bmc?opt=get&type=power HTTP/1.1"]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_v1_login_does_not_request_authenticate() {
+        let (host, seen) = old_board();
+        let creds = (Some("root".to_owned()), Some("secret".to_owned()));
+        // No proxy: a developer HTTP_PROXY would hide whether this process
+        // posted to the board standing in for the BMC.
+        let client = Client::builder().no_proxy().build().unwrap();
+        let request = Request::new(host.clone(), ApiVersion::V1, creds.clone(), "test").unwrap();
+        let err = request.send(client.clone()).await.unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("--allow-cleartext-auth"),
+            "the refusal has to name the flag: {text}"
+        );
+        assert!(
+            text.contains("plain HTTP"),
+            "the refusal has to say why: {text}"
+        );
+        assert!(
+            !text.contains("error sending request"),
+            "the send path must return before client.post: {text}"
+        );
+        let refused = seen.lock().unwrap().clone();
+        assert!(
+            refused.iter().all(|line| !line.contains("/authenticate")),
+            "a refused v1 login must not request /authenticate, saw {refused:?}"
+        );
+
+        // Same server, flag set: it does record /authenticate, so the empty
+        // log above is the refusal and not a fixture that never accepts.
+        let mut allowed = Request::new(host, ApiVersion::V1, creds, "test").unwrap();
+        allowed.allow_cleartext_auth();
+        allowed.send(client).await.unwrap();
+        let allowed_calls = seen.lock().unwrap().clone();
+        assert!(
+            allowed_calls
+                .iter()
+                .any(|line| line.contains("/authenticate")),
+            "an opted-in login does request /authenticate, saw {allowed_calls:?}"
+        );
     }
 }

@@ -111,7 +111,10 @@ impl LegacyHandler {
                 )
             })
             .unwrap_or("TPI".to_string());
-        let request = Request::new(host.clone(), version, creds, &user_agent)?;
+        let mut request = Request::new(host.clone(), version, creds, &user_agent)?;
+        if args.allow_cleartext_auth {
+            request.allow_cleartext_auth();
+        }
         let (client, tls_report) = Self::create_client(version, &host, args)?;
 
         Ok(Self {
