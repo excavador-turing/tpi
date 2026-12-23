@@ -100,7 +100,7 @@ impl LegacyHandler {
     pub fn new(host: String, args: &Cli) -> anyhow::Result<Self> {
         let json = args.json;
         let version = args.api_version.expect("Missing API version");
-        let creds = (args.user.clone(), args.password.clone());
+        let creds = (args.user.clone(), crate::cli::resolve_password(args)?);
         let user_agent = PlatformInfo::new()
             .map(|nfo| {
                 format!(

@@ -15,6 +15,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **`--password-file` and `--password-stdin`.** A script can pass the password
+  without putting it in the process list or the shell history. The file is
+  refused when the group or anyone else can read it. `--password` and an
+  inline `TPI_PASSWORD` still work, and each prints a warning on stderr.
+
 ### Security
 
 - **`serde_json` 1.0.157, from 1.0.154.** Three advisories against the
