@@ -15,6 +15,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **A refused legacy command exits non-zero.** `tpi power` and the other
+  legacy commands used to print bmcd's refusal and exit 0, because only a
+  JSON `response` key was checked. The HTTP status is now an error, read the
+  same way as the newer commands. A problem+json `detail` is that message
+  when the body has no `response` key, which is what a factory-password board
+  sends. A malformed envelope is an error rather than a success.
+- **Unexpected legacy payloads are errors instead of panics.** A missing key,
+  a value of the wrong type, or an empty array used to abort with a backtrace.
+  `tpi uart get` does that when a node's serial port failed to open.
+
 ### Security
 
 - **`serde_json` 1.0.157, from 1.0.154.** Three advisories against the

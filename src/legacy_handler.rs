@@ -250,6 +250,17 @@ impl LegacyHandler {
             return Ok(0);
         }
 
+        // The same reading as `fork::unwrap`. A non-success status used to
+        // be printed and then exited 0, so a script believed the node changed.
+        // Read the query before `send` takes the request.
+        let what = self
+            .request
+            .url()
+            .query_pairs()
+            .find(|(key, _)| key == "type")
+            .map(|(_, value)| value.into_owned())
+            .unwrap_or_else(|| "request".to_string());
+
         let response = self.request.send(self.client).await?;
         let status = response.status();
         let bytes = response.bytes().await?;
@@ -263,33 +274,23 @@ impl LegacyHandler {
             ),
         };
 
+        if let Some(error) = crate::fork::refusal(status, &body, &what) {
+            return Err(error);
+        }
+
         if self.json {
             println!("{body}");
             return Ok(0);
         }
 
-        body.get("response")
-            .ok_or_else(|| anyhow::anyhow!("expected 'response' key in JSON payload"))
-            .map(|response| {
-                let extracted = response
-                    .as_array()
-                    .unwrap_or_else(|| panic!("API error: `response` is not an array"))
-                    .first()
-                    .unwrap_or_else(|| panic!("API error: `response` is empty"));
-                let default_print = || {
-                    // In this case there is no printer set, fallback on
-                    // printing the http response body as text.
-                    println!("{}", extracted);
-                };
-
-                self.response_printer.map_or_else(default_print, |f| {
-                    if let Err(e) = f(extracted) {
-                        default_print();
-                        println!("{}", e);
-                    }
-                });
-            })
-            .map(|_| 0)
+        let extracted = crate::fork::response_entry(&body)?;
+        if let Some(printer) = self.response_printer {
+            printer(extracted)?;
+        } else {
+            // No printer was set. Print the entry as text.
+            println!("{extracted}");
+        }
+        Ok(0)
     }
 
     fn handle_info(&mut self) {
@@ -487,7 +488,7 @@ impl LegacyHandler {
             bail!("Failed to begin flashing: {}", status);
         }
 
-        let handle_id = get_json_num(&json_res?, "handle");
+        let handle_id = get_json_num(&json_res?, "handle")?;
 
         println!("Flashing from image file {}...", args.image_path.display());
 
@@ -845,7 +846,9 @@ fn print_power_status_nodes(map: &serde_json::Value) -> anyhow::Result<()> {
         .get("result")
         .context("API error")?
         .as_array()
-        .context("API error")?[0]
+        .context("API error")?
+        .first()
+        .context("API error: `result` is empty")?
         .as_object()
         .context("response parse error")?;
 
@@ -867,7 +870,7 @@ fn print_power_status_nodes(map: &serde_json::Value) -> anyhow::Result<()> {
 }
 
 fn result_printer(result: &serde_json::Value) -> anyhow::Result<()> {
-    let res = get_json_str(result, "result");
+    let res = get_json_str(result, "result")?;
     println!("{}", res);
     Ok(())
 }
@@ -877,28 +880,33 @@ fn info_printer(map: &serde_json::Value) -> anyhow::Result<()> {
         .get("result")
         .context("API error")?
         .as_array()
-        .context("API error")?[0]
+        .context("API error")?
+        .first()
+        .context("API error: `result` is empty")?
         .as_object()
         .context("response parse error")?;
 
     println!("|{:-^15}|{:-^28}|", "key", "value");
     for (key, value) in results {
-        println!(" {:<15}: {}", key, value.as_str().expect("API error"));
+        let text = value.as_str().context("API error")?;
+        println!(" {:<15}: {}", key, text);
     }
     println!("|{:-^15}|{:-^28}|", "", "");
     Ok(())
 }
 
 fn print_usb_status(map: &serde_json::Value) -> anyhow::Result<()> {
-    let results = &map
+    let results = map
         .get("result")
         .context("API error")?
         .as_array()
-        .context("API error")?[0];
+        .context("API error")?
+        .first()
+        .context("API error: `result` is empty")?;
 
-    let node = get_json_str(results, "node").to_lowercase();
-    let mode = get_json_str(results, "mode").to_lowercase();
-    let route = get_json_str(results, "route").to_lowercase();
+    let node = get_json_str(results, "node")?.to_lowercase();
+    let mode = get_json_str(results, "mode")?.to_lowercase();
+    let route = get_json_str(results, "route")?.to_lowercase();
 
     println!("{:^12}-->{:^12}", "USB Host", "USB Device");
 
@@ -914,7 +922,7 @@ fn print_usb_status(map: &serde_json::Value) -> anyhow::Result<()> {
 }
 
 fn uart_printer(map: &serde_json::Value) -> anyhow::Result<()> {
-    let data = get_json_str(map, "uart");
+    let data = get_json_str(map, "uart")?;
 
     print!("{data}");
 
@@ -923,7 +931,7 @@ fn uart_printer(map: &serde_json::Value) -> anyhow::Result<()> {
 
 fn cooling_printer(map: &serde_json::Value) -> anyhow::Result<()> {
     if map.get("result").and_then(|r| r.as_str()).is_some() {
-        println!("{}", get_json_str(map, "result"));
+        println!("{}", get_json_str(map, "result")?);
         return Ok(());
     }
 
@@ -941,9 +949,9 @@ fn cooling_printer(map: &serde_json::Value) -> anyhow::Result<()> {
             "Device", "Speed", "Max Speed", "Governor"
         );
         for device in results {
-            let name = get_json_str(device, "device");
-            let speed = get_json_num(device, "speed");
-            let max_speed = get_json_num(device, "max_speed");
+            let name = get_json_str(device, "device")?;
+            let speed = get_json_num(device, "speed")?;
+            let max_speed = get_json_num(device, "max_speed")?;
             // A daemon older than 2.21 sends no `overridden`, and the honest
             // word for that is not "running" -- it is that this daemon does
             // not say. Printing "running" there would be inventing the one
@@ -985,11 +993,11 @@ fn build_spinner() -> ProgressBar {
     pb
 }
 
-fn get_json_str<'m>(map: &'m serde_json::Value, key: &str) -> &'m str {
+fn get_json_str<'m>(map: &'m serde_json::Value, key: &str) -> anyhow::Result<&'m str> {
     map.get(key)
-        .unwrap_or_else(|| panic!("API error: expected `{}` key", key))
+        .with_context(|| format!("API error: expected `{key}` key"))?
         .as_str()
-        .unwrap_or_else(|| panic!("API error: `{}` is not a string", key))
+        .with_context(|| format!("API error: `{key}` is not a string"))
 }
 
 #[derive(Debug)]
@@ -1017,8 +1025,8 @@ fn read_flash_status(
 
     if let Some(map) = json.get("Transferring") {
         return Ok(FlashProgress::Transferring {
-            id: get_json_num(map, "id"),
-            file_size: get_json_num(map, "size"),
+            id: get_json_num(map, "id")?,
+            file_size: get_json_num(map, "size")?,
             bytes_written: map.get("bytes_written").and_then(|v| v.as_u64()),
         });
     }
@@ -1034,11 +1042,11 @@ fn read_flash_status(
     bail!("Unexpected response: {json:#?}");
 }
 
-fn get_json_num(map: &serde_json::Value, key: &str) -> u64 {
+fn get_json_num(map: &serde_json::Value, key: &str) -> anyhow::Result<u64> {
     map.get(key)
-        .unwrap_or_else(|| panic!("API error: expected `{}` key", key))
+        .with_context(|| format!("API error: expected `{key}` key"))?
         .as_u64()
-        .unwrap_or_else(|| panic!("API error: `{}` is not a number", key))
+        .with_context(|| format!("API error: `{key}` is not a number"))
 }
 
 #[cfg(test)]
@@ -1067,5 +1075,37 @@ mod flash_status_tests {
             read_flash_status(StatusCode::OK, &json).unwrap(),
             FlashProgress::Done
         ));
+    }
+}
+
+#[cfg(test)]
+mod printer_tests {
+    use super::{info_printer, print_power_status_nodes, uart_printer};
+
+    #[test]
+    fn an_empty_power_array_is_an_error() {
+        let err = print_power_status_nodes(&serde_json::json!({"result": []})).unwrap_err();
+        assert!(err.to_string().contains("empty"), "{err}");
+    }
+
+    #[test]
+    fn info_rejects_a_value_that_is_not_a_string() {
+        let err = info_printer(&serde_json::json!({"result": [{"node": 1}]})).unwrap_err();
+        assert!(err.to_string().contains("API error"), "{err}");
+    }
+
+    /// bmcd 2.52.0 answers `uart get` with a 500 body and no `uart` key when
+    /// the node's port failed to open. That used to panic.
+    #[test]
+    fn a_missing_uart_key_is_an_error() {
+        let err = uart_printer(&serde_json::json!({"result": "serial port failed"})).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("uart"), "{text}");
+    }
+
+    #[test]
+    fn a_uart_value_of_the_wrong_type_is_an_error() {
+        let err = uart_printer(&serde_json::json!({"uart": 1})).unwrap_err();
+        assert!(err.to_string().contains("not a string"), "{err}");
     }
 }

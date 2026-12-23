@@ -375,7 +375,9 @@ pub async fn call_path(
 ///
 /// Recognised by the problem document's own title rather than by the status,
 /// because 403 is also what a wrong password and a refused switch
-/// confirmation answer, and those want their own words.
+/// confirmation answer, and those want their own words. The words to print
+/// are that document's `detail`: bmcd's reason. A legacy `response` envelope
+/// is not this gate, and is left for the caller.
 fn factory_password_refusal(
     status: reqwest::StatusCode,
     body: &serde_json::Value,
@@ -383,17 +385,16 @@ fn factory_password_refusal(
     if status != reqwest::StatusCode::FORBIDDEN {
         return None;
     }
+    if body.get("response").is_some() {
+        return None;
+    }
     let title = body.get("title").and_then(|t| t.as_str())?;
     if !title.contains("factory password") {
         return None;
     }
-    Some(
-        "this board is still using the password it shipped with, so it will do nothing else \
-         until that is changed.\n\nThe password is printed in the quick-start guide and is \
-         the same on every board, which is why the board refuses. Open the board's web \
-         interface and it will ask for a new one; there is nothing else to do first."
-            .to_string(),
-    )
+    body.get("detail")
+        .and_then(|d| d.as_str())
+        .map(str::to_owned)
 }
 
 /// A board's refusal: its sentence, and the status it came with.
@@ -471,47 +472,8 @@ async fn unwrap(
         )
     })?;
 
-    if !status.is_success() {
-        // A board that has never had its password changed refuses almost
-        // everything, and the bare refusal would read as a permissions
-        // problem with whatever was asked for. It is not: it is the board
-        // saying it has not been set up. Worth its own message, with the one
-        // thing that will fix it.
-        if let Some(message) = factory_password_refusal(status, &body) {
-            bail!("{what}: {message}");
-        }
-
-        // A refusal in `application/problem+json` -- the shape every path on
-        // the fork's own endpoints uses -- puts its sentence in `detail`.
-        // Without this the fallback below prints the whole object, message
-        // escaped and buried, which is how a perfectly clear refusal reads as
-        // a parser error.
-        if let Some(detail) = body.get("detail").and_then(|d| d.as_str()) {
-            return Err(Refusal::new(status, format!("{what}: {detail}")).into());
-        }
-
-        // bmcd puts its refusal in the body; the status alone ("400 Bad
-        // Request") is never the useful half.
-        //
-        // The refusal arrives in the same wrapper as a success --
-        // `{"response":[{"result":"the message"}]}` -- and reading `response`
-        // as a string missed that, so every refusal printed as raw JSON with
-        // the message buried and escaped inside it. Dig through the wrapper,
-        // and fall back to the whole body only when the shape is unfamiliar.
-        let detail = body
-            .get("response")
-            .and_then(|r| r.as_array())
-            .and_then(|items| items.first())
-            .and_then(|first| first.get("result").or(Some(first)))
-            .and_then(|v| v.as_str())
-            .map(str::to_owned)
-            .or_else(|| {
-                body.get("response")
-                    .and_then(|r| r.as_str())
-                    .map(str::to_owned)
-            })
-            .unwrap_or_else(|| body.to_string());
-        return Err(Refusal::new(status, format!("{what}: {detail}")).into());
+    if let Some(error) = refusal(status, &body, what) {
+        return Err(error);
     }
 
     // The legacy API wraps an answer as `{"response":[{"result": ...}]}`, and
@@ -525,22 +487,98 @@ async fn unwrap(
     //
     // Not every endpoint uses the wrapper: the transfer endpoint answers with
     // a bare `{"handle": N}`. So unwrap when the shape is there and pass the
-    // body through when it is not, rather than assuming either.
-    let Some(response) = body.get("response") else {
+    // body through when it is not. A `response` key that is not a non-empty
+    // array is a malformed envelope, and that is an error rather than a
+    // success that hands the caller the wrong value.
+    opened_envelope(body)
+}
+
+/// Why a non-success response failed, or `None` when the status is a success.
+///
+/// Shared with the legacy command path, which used to ignore the status.
+/// A problem+json `detail` is the message when there is no `response` key,
+/// which is what a factory-password board sends. The legacy envelope keeps
+/// its sentence in `result`.
+pub(crate) fn refusal(
+    status: reqwest::StatusCode,
+    body: &serde_json::Value,
+    what: &str,
+) -> Option<anyhow::Error> {
+    if status.is_success() {
+        return None;
+    }
+
+    // The factory gate is 403 problem+json: the title names the factory
+    // password and the reason is `detail`, with no `response` key. Print
+    // that reason. A paragraph of our own would hide the instruction bmcd
+    // sent, and the missing key used to be reported as the error.
+    if let Some(message) = factory_password_refusal(status, body) {
+        return Some(anyhow::anyhow!("{what}: {message}"));
+    }
+
+    // A refusal in `application/problem+json` puts its sentence in `detail`.
+    // Without this the fallback prints the whole object, message escaped and
+    // buried. When a `response` key is also present, that envelope is the
+    // legacy shape and its sentence is in `result` instead.
+    if body.get("response").is_none() {
+        if let Some(detail) = body.get("detail").and_then(|d| d.as_str()) {
+            return Some(Refusal::new(status, format!("{what}: {detail}")).into());
+        }
+    }
+
+    // bmcd puts its refusal in the body; the status alone ("400 Bad
+    // Request") is never the useful half.
+    let detail = body
+        .get("response")
+        .and_then(|r| r.as_array())
+        .and_then(|items| items.first())
+        .and_then(|first| first.get("result").or(Some(first)))
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+        .or_else(|| {
+            body.get("response")
+                .and_then(|r| r.as_str())
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            body.get("detail")
+                .and_then(|d| d.as_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| body.to_string());
+    Some(Refusal::new(status, format!("{what}: {detail}")).into())
+}
+
+/// The first entry of a legacy `response` array.
+///
+/// A missing key, a value that is not an array, or an empty array is an
+/// error. Callers used to panic on those.
+pub(crate) fn response_entry(body: &serde_json::Value) -> Result<&serde_json::Value> {
+    let response = body
+        .get("response")
+        .context("expected 'response' key in JSON payload")?;
+    let items = response
+        .as_array()
+        .context("API error: `response` is not an array")?;
+    items.first().context("API error: `response` is empty")
+}
+
+/// Unwrap a success body. A missing `response` key is the bare payload some
+/// endpoints return. A `response` key that is not a non-empty array used to
+/// come back as `Ok`; it is a malformed envelope.
+fn opened_envelope(body: serde_json::Value) -> Result<serde_json::Value> {
+    let Some(response) = body.get("response").cloned() else {
         return Ok(body);
     };
-
-    match response.as_array().and_then(|items| items.first()) {
-        Some(first) => Ok(first
-            .get("result")
-            .cloned()
-            // An entry with no `result` is the shape `opt=set` returns for a
-            // plain acknowledgement; hand back the entry rather than nothing.
-            .unwrap_or_else(|| first.clone())),
-        // `response` present but not an array of objects -- a refusal body,
-        // or a string acknowledgement.
-        None => Ok(response.clone()),
-    }
+    let Some(first) = response.as_array().and_then(|items| items.first().cloned()) else {
+        bail!("the board returned a response that is not a JSON envelope");
+    };
+    Ok(first
+        .get("result")
+        .cloned()
+        // An entry with no `result` is the shape `opt=set` returns for a
+        // plain acknowledgement; hand back the entry rather than nothing.
+        .unwrap_or(first))
 }
 
 pub async fn about(request: &Request, client: &Client) -> Result<About> {
@@ -614,13 +652,12 @@ mod tests {
 
     #[test]
     fn a_factory_board_is_recognised_by_what_it_says() {
-        let message = factory_password_refusal(
-            StatusCode::FORBIDDEN,
-            &problem("This board is still using its factory password"),
-        )
-        .expect("that is the one");
-        assert!(message.contains("quick-start guide"), "{message}");
-        assert!(message.contains("web interface"), "{message}");
+        let body = problem("This board is still using its factory password");
+        let message =
+            factory_password_refusal(StatusCode::FORBIDDEN, &body).expect("that is the one");
+        let detail = body["detail"].as_str().expect("detail");
+        assert_eq!(message, detail);
+        assert!(!message.contains("quick-start guide"), "{message}");
     }
 
     /// 403 is also what a wrong password and a refused switch confirmation
@@ -741,5 +778,91 @@ mod tests {
     #[test]
     fn a_json_refusal_is_not_an_absent_endpoint() {
         assert!(!endpoint_is_absent(reqwest::StatusCode::BAD_REQUEST, true));
+    }
+
+    #[test]
+    fn a_non_success_status_is_an_error() {
+        let body = json!({"response":[{"result":"node is busy"}]});
+        let err = refusal(StatusCode::CONFLICT, &body, "power").expect("refused");
+        let text = err.to_string();
+        assert!(text.contains("node is busy"), "{text}");
+        assert!(err.downcast_ref::<Refusal>().is_some());
+        assert!(refusal(StatusCode::OK, &body, "power").is_none());
+    }
+
+    /// The factory gate answers 403 problem+json, with the reason in `detail`
+    /// and no `response` key. The legacy path used to say the key was missing.
+    #[test]
+    fn a_problem_without_a_response_key_uses_detail() {
+        let body = json!({
+            "title": "Forbidden",
+            "status": 403,
+            "detail": "change the password first"
+        });
+        let err = refusal(StatusCode::FORBIDDEN, &body, "power").expect("refused");
+        let text = err.to_string();
+        assert!(text.contains("change the password first"), "{text}");
+        assert!(!text.contains("expected 'response'"), "{text}");
+    }
+
+    #[test]
+    fn a_factory_password_board_is_explained() {
+        let body = problem("This board is still using its factory password");
+        let detail = body["detail"].as_str().expect("detail");
+        let err = refusal(StatusCode::FORBIDDEN, &body, "power").expect("refused");
+        let text = err.to_string();
+        assert_eq!(text, format!("power: {detail}"));
+        assert!(!text.contains("quick-start guide"), "{text}");
+        assert!(!text.contains("expected 'response'"), "{text}");
+        assert!(err.downcast_ref::<Refusal>().is_none());
+    }
+
+    /// bmcd's factory gate: 403 problem+json, a title about the factory
+    /// password, the reason in `detail`, and no `response` key. The printed
+    /// sentence is that detail. The local paragraph is not substituted.
+    #[test]
+    fn a_factory_gate_prints_bmcd_detail() {
+        let detail = "Change it from the interface, or POST /api/bmc/access/password.";
+        let body = json!({
+            "type": "about:blank",
+            "title": "This board is still using its factory password",
+            "status": 403,
+            "detail": detail,
+        });
+        assert!(body.get("response").is_none());
+        let err = refusal(StatusCode::FORBIDDEN, &body, "power").expect("refused");
+        let text = err.to_string();
+        assert_eq!(text, format!("power: {detail}"));
+        assert!(
+            detail.contains("quick-start guide") || !text.contains("quick-start guide"),
+            "{text}"
+        );
+        assert!(!text.contains("expected 'response'"), "{text}");
+    }
+
+    #[test]
+    fn a_normal_envelope_yields_the_result() {
+        let body = json!({"response":[{"result":"ok"}]});
+        assert_eq!(opened_envelope(body).unwrap(), json!("ok"));
+    }
+
+    #[test]
+    fn a_body_without_a_response_key_is_the_payload() {
+        let body = json!({"handle": 7});
+        assert_eq!(opened_envelope(body).unwrap(), json!({"handle": 7}));
+    }
+
+    #[test]
+    fn a_malformed_envelope_is_not_ok() {
+        let empty = opened_envelope(json!({"response":[]})).unwrap_err();
+        assert!(empty.to_string().contains("not a JSON envelope"));
+        let text = opened_envelope(json!({"response":"ok"})).unwrap_err();
+        assert!(text.to_string().contains("not a JSON envelope"));
+        let missing = response_entry(&json!({"detail":"no"})).unwrap_err();
+        assert!(missing.to_string().contains("expected 'response'"));
+        let not_array = response_entry(&json!({"response":"ok"})).unwrap_err();
+        assert!(not_array.to_string().contains("not an array"));
+        let empty_entry = response_entry(&json!({"response":[]})).unwrap_err();
+        assert!(empty_entry.to_string().contains("empty"));
     }
 }
