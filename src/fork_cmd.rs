@@ -1229,6 +1229,17 @@ fn print_address_pending(value: &serde_json::Value) {
     println!("{CONFIRM_ADDRESS_FROM_HERE}");
 }
 
+/// The export can name the board, its time sources and its node settings.
+/// `std::fs::write` would create that file as 0644 under a normal umask.
+/// `write_private` creates it as 0600 and replaces an existing file by
+/// rename, so the result is 0600 even when the old one was not.
+fn write_export_file(path: &std::path::Path, document: &str) -> Result<()> {
+    let bytes = format!("{document}\n");
+    // `write_private` already reports `writing {path}`; a second context
+    // would name the path twice.
+    crate::cache::write_private(path, bytes.as_bytes())
+}
+
 /// `tpi config export | import`
 pub async fn config_cmd(
     request: &Request,
@@ -1245,8 +1256,7 @@ pub async fn config_cmd(
 
             match file {
                 Some(path) => {
-                    std::fs::write(path, format!("{document}\n"))
-                        .with_context(|| format!("cannot write {}", path.display()))?;
+                    write_export_file(path, &document)?;
                     if !json {
                         println!("written to {}", path.display());
                     }
@@ -2908,5 +2918,50 @@ mod unstage_tests {
             unstage_summary(&before, &after),
             "unstaged v2.57.0; the next boot starts the running firmware"
         );
+    }
+}
+
+#[cfg(unix)]
+#[cfg(test)]
+mod export_file {
+    use super::write_export_file;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn scratch() -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("tpi-export-{}-{n}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_new_export_is_mode_0600() {
+        let dir = scratch();
+        let path = dir.join("board.json");
+        write_export_file(&path, "{\"hostname\":\"pi\"}").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{\"hostname\":\"pi\"}\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Replacing a world-readable file must not keep that mode. The helper
+    /// renames a 0600 temporary over the destination.
+    #[test]
+    fn replacing_a_world_readable_file_leaves_mode_0600() {
+        let dir = scratch();
+        let path = dir.join("board.json");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_export_file(&path, "{}").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "mode was {mode:o}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
