@@ -1,0 +1,74 @@
+# Adds the Mac files to a release that went out without them.
+#
+# release.yml does not wait when GitHub has no free Mac machine. This looks
+# every six hours if the newest release lacks a Mac file, builds both from the
+# release's tag and adds what is missing. A run that gets no machine either is
+# red, and the next one tries again.
+#
+# After two weeks it stops by itself, so that a lasting problem does not make a
+# red run four times a day. By hand it works for any release:
+#   gh workflow run mac-files.yaml --repo excavador-turing/tpi -f tag=vX.Y.Z
+name: Mac files
+
+on:
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "A release, such as v3.1.1. Empty: the newest one."
+        type: string
+        default: ""
+
+concurrency:
+  group: mac-files
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  look:
+    name: is a Mac file missing
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.look.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: look
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          MAX_AGE_DAYS: ${{ github.event_name == 'schedule' && '14' || '' }}
+        run: |
+          set -eo pipefail
+          scripts/ci/mac_files.sh look | tee -a "$GITHUB_OUTPUT"
+
+  build:
+    name: macOS
+    needs: look
+    if: needs.look.outputs.tag != ''
+    uses: ./.github/workflows/build-macos.yaml
+    with:
+      ref: refs/tags/${{ needs.look.outputs.tag }}
+
+  add:
+    name: add them to the release
+    needs: [look, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # the files of the release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: artifacts
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.look.outputs.tag }}
+        run: scripts/ci/mac_files.sh add artifacts

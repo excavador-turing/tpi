@@ -15,6 +15,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **A release no longer waits for a Mac.** GitHub sometimes has no free Mac
+  machine for hours. The Linux and Windows files are published without it, and
+  the two Mac files are added when there is one, usually within a day. This is
+  also how v3.1.1 gets its missing file for Intel Macs.
+
 ## [v3.1.1] — 2026-12-24
 
 ### Fixed

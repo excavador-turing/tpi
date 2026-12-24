@@ -90,7 +90,8 @@ Each release carries an archive per platform and a `SHA256SUMS` file:
   `sudo tar -xzf <archive> -C /` to install under `/usr`, or take
   `usr/bin/tpi` out of it.
 - macOS: `tpi-aarch64-apple-darwin.tar.gz` (Apple silicon) and
-  `tpi-x86_64-apple-darwin.tar.gz` (Intel).
+  `tpi-x86_64-apple-darwin.tar.gz` (Intel). A new release can lack them for some
+  hours, when GitHub has no free Mac to build them; take the release before it.
 - Windows: `tpi.exe`.
 
 Check what you downloaded against `SHA256SUMS` before you run it.
