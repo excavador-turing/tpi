@@ -896,8 +896,13 @@ mod tests {
                 let mut body = vec![0u8; length];
                 reader.read_exact(&mut body).unwrap();
                 let line = line.trim().to_owned();
+                // The localhost build sends the first request with no bearer.
+                // A 401 is what makes that build log in, so two sends can
+                // show that the issued bearer is reused.
                 let (status, body) = if line.contains("/authenticate") {
                     ("200 OK", format!(r#"{{"id":"{issued}"}}"#))
+                } else if authorization.is_none() {
+                    ("401 Unauthorized", "login required".to_owned())
                 } else {
                     ("200 OK", r#"{"response":[{"result":"ok"}]}"#.to_owned())
                 };
