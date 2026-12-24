@@ -13,7 +13,11 @@
 // limitations under the License.
 
 use anyhow::{bail, Context, Result};
-use clap::{builder::NonEmptyStringValueParser, Args, Parser, Subcommand, ValueEnum};
+use clap::{
+    builder::{NonEmptyStringValueParser, Resettable},
+    error::ErrorKind,
+    Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum,
+};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -64,8 +68,9 @@ pub struct Cli {
     )]
     pub password: Option<String>,
 
-    /// Read the password from this file. The file must not be readable by the
-    /// group or by anyone else. This is how a script should pass a password.
+    /// Read the password from this file. The file must not be readable or
+    /// writable by the group or by anyone else. This is how a script should
+    /// pass a password. It is used instead of an exported `TPI_PASSWORD`.
     #[arg(
         long,
         global = true,
@@ -854,6 +859,30 @@ pub struct SdcardArgs {
     pub path: Option<String>,
 }
 
+/// The command line, with an exported `TPI_PASSWORD` giving way to
+/// `--password-file` and `--password-stdin`.
+///
+/// clap counts a value from the environment as if the flag had been typed, so
+/// a user who only exported the variable was told that `--password-file` and
+/// `--password` cannot be combined. What is typed wins over the environment.
+/// Two password flags on the command line are still an error.
+pub fn parse_from<I, T>(args: I) -> Result<Cli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+    let error = match Cli::try_parse_from(&args) {
+        Err(error) if error.kind() == ErrorKind::ArgumentConflict => error,
+        parsed => return parsed,
+    };
+    let without_variable = Cli::command().mut_arg("PASS", |arg| arg.env(Resettable::Reset));
+    match without_variable.try_get_matches_from(&args) {
+        Ok(matches) => Cli::from_arg_matches(&matches),
+        Err(_) => Err(error),
+    }
+}
+
 /// The password the rest of the program should use.
 ///
 /// `--password` and `TPI_PASSWORD` still work. They warn, because one is in
@@ -900,15 +929,16 @@ fn read_password_file(path: &Path) -> Result<String> {
     if !meta.is_file() {
         bail!("{} is not a regular file", path.display());
     }
-    // Group- or world-readable is the leak this flag exists to avoid.
+    // Group- or world-readable is the leak this flag exists to avoid, and
+    // whoever can write the file chooses the password that is sent.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = meta.permissions().mode();
-        if mode & 0o044 != 0 {
+        if mode & 0o066 != 0 {
             bail!(
-                "{} is readable by the group or by other users (mode {:o}); a password file must \
-                 be readable only by its owner",
+                "{} is readable or writable by the group or by other users (mode {:o}); a \
+                 password file must be private to its owner: chmod 600",
                 path.display(),
                 mode & 0o777
             );
@@ -990,6 +1020,12 @@ mod password_source {
 
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
         assert!(read_password_file(&path).is_err());
+
+        for mode in [0o620, 0o602] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let writable = read_password_file(&path).unwrap_err().to_string();
+            assert!(writable.contains("writable"), "{writable}");
+        }
 
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(read_password_file(&path).unwrap(), "s3cret");

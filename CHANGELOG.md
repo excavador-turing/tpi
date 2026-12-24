@@ -50,7 +50,8 @@ these:
 
 - **`--password-file` and `--password-stdin`.** A script can pass the password
   without putting it in the process list or the shell history. The file is
-  refused when the group or anyone else can read it. `--password` and an
+  refused when the group or anyone else can read or write it. An exported
+  `TPI_PASSWORD` is ignored when one of them is given. `--password` and an
   inline `TPI_PASSWORD` still work, and each prints a warning on stderr.
   ([#39](https://github.com/excavador-turing/tpi/pull/39))
 
@@ -99,8 +100,9 @@ these:
 
 - **Server text is stripped of terminal control characters before it is
   printed.** A BMC can put an escape sequence in a file name, a reason, a
-  power value or an error body. tpi now drops C0 controls other than tab, LF
-  and CR, and drops DEL and C1, on the way to the terminal. The UART byte
+  power value or an error body. tpi now drops C0 controls other than tab and
+  line endings, and drops DEL, C1, a carriage return in the middle of a line
+  and the Unicode direction controls, on the way to the terminal. The UART byte
   stream is unchanged. ([#42](https://github.com/excavador-turing/tpi/pull/42))
 - **`serde_json` 1.0.157, from 1.0.154.** Three advisories against the
   older version: deserializing a `RawValue` from a `Map` skipped JSON

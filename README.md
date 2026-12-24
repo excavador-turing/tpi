@@ -70,10 +70,11 @@ tpi --user root --password-file ~/.config/tpi-password info
 printf '%s\n' "$PASSWORD" | tpi --user root --password-stdin info
 ```
 
-The file must be readable only by its owner. A file that is group- or
-world-readable is refused. `--password`, `--password-file` and
-`--password-stdin` cannot be combined, and an exported `TPI_PASSWORD` counts as
-`--password`, so unset it first. Without `--user`, tpi asks for the user name.
+The file must be private to its owner (`chmod 600`). A file that the group or
+anyone else can read or write is refused. `--password`, `--password-file` and
+`--password-stdin` cannot be combined. An exported `TPI_PASSWORD` is ignored
+when one of the other two is given. Without `--user`, tpi asks for the user
+name.
 
 ## Installation
 

@@ -23,14 +23,14 @@ mod sanitize;
 mod tls_verify;
 
 use crate::legacy_handler::LegacyHandler;
-use clap::{CommandFactory, Parser};
+use clap::CommandFactory;
 use clap_complete::generate;
 use cli::Cli;
 use std::{io, process::ExitCode};
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = cli::parse_from(std::env::args_os()).unwrap_or_else(|error| error.exit());
     if let Some(shell) = cli.gencompletion {
         generate(
             shell,

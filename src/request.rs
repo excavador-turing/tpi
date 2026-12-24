@@ -633,6 +633,78 @@ mod tests {
         );
     }
 
+    /// Every request built from another one keeps what was decided for the run.
+    /// Without `skip_token_cache`, `--insecure` would send the saved token to a
+    /// host nobody verified.
+    ///
+    /// The cache directory comes from the environment, so the body runs in a
+    /// child of this test binary with a directory of its own.
+    #[test]
+    fn a_request_built_from_an_insecure_one_never_uses_the_saved_token() {
+        const CHILD: &str = "TPI_TEST_DERIVED_TOKEN";
+        if std::env::var_os(CHILD).is_none() {
+            let root = std::env::temp_dir().join(format!("tpi-derived-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir(&root).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture"])
+                .arg("request::tests::a_request_built_from_an_insecure_one_never_uses_the_saved_token")
+                .env(CHILD, "1")
+                .env("HOME", &root)
+                .env("XDG_CACHE_HOME", &root)
+                .output()
+                .unwrap();
+            let _ = fs::remove_dir_all(&root);
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && text.contains("1 passed"),
+                "{text}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let client = Client::new();
+        let host = "board.local";
+        let new = || Request::new(host.into(), ApiVersion::V1_1, (None, None), "test").unwrap();
+        let derived = |request: &Request| {
+            [
+                request.to_get().unwrap(),
+                request.to_post().unwrap(),
+                request.to_path(Method::POST, "about", None).unwrap(),
+                request.clone(),
+                request.to_get().unwrap().to_post().unwrap(),
+            ]
+        };
+        cache_token(host, ApiVersion::V1_1, "saved", false).unwrap();
+
+        // The control: a verified run does use the saved token.
+        for request in derived(&new()) {
+            let token = runtime.block_on(request.get_bearer_token(&client));
+            assert_eq!(token.unwrap(), "saved");
+        }
+
+        let mut insecure = new();
+        insecure.skip_token_cache();
+        insecure.allow_cleartext_auth();
+        for request in derived(&insecure) {
+            assert!(request.skip_token_cache);
+            assert!(request.allow_cleartext);
+            assert!(Arc::ptr_eq(&request.bearer, &insecure.bearer));
+            assert!(read_cached_token(host, request.ver, request.skip_token_cache).is_none());
+        }
+        // The bearer of this run is shared, and is the one that is sent.
+        insecure.to_get().unwrap().remember_session_bearer("fresh");
+        for request in derived(&insecure) {
+            let token = runtime.block_on(request.get_bearer_token(&client));
+            assert_eq!(token.unwrap(), "fresh");
+        }
+        let file = token_file(host, ApiVersion::V1_1).unwrap();
+        assert_eq!(fs::read_to_string(file).unwrap(), "saved");
+    }
+
     #[test]
     fn an_unverified_run_does_not_read_or_write_or_delete_the_token() {
         use std::sync::atomic::{AtomicU64, Ordering};
