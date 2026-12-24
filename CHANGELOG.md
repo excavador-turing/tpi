@@ -34,6 +34,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   anyone on the path can read them. Without the flag, tpi exits before it
   prompts or posts, and the error names the flag. With the flag, tpi warns on
   stderr first. v1.1 over HTTPS is unchanged.
+- **`--insecure` warns, and does not touch the token cache.** The flag and
+  `TPI_INSECURE` turn verification off for every host. tpi now says so on
+  stderr, once per run, and it neither reads nor writes the saved login token
+  while verification is off. A failure to write the cache, on a verified run,
+  is reported on stderr so `--json` stays valid.
 
 ### Fixed
 

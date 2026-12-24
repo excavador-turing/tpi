@@ -41,6 +41,10 @@ async fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    if cli.insecure {
+        eprintln!("{}", crate::request::INSECURE_WARNING);
+    }
+
     match execute_cli_command(&cli).await {
         Ok(code) => ExitCode::from(code),
         Err(e) => {

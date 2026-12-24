@@ -52,7 +52,8 @@ Things to know:
   is checked against the usual CA roots.
 - **`--insecure`** (or `TPI_INSECURE=1`) skips the check as before. It is
   there for a lab, and not meant to stay in scripts: with it, the password
-  goes to whoever answers.
+  goes to whoever answers. tpi warns on stderr every time it is set, and it
+  does not reuse or store a login token while verification is off.
 - Over plain `http` (an old board, `-a v1`) there is no certificate, so
   `--pin` does nothing and nothing is remembered. Logging in sends the
   password in clear. tpi refuses to prompt or post it unless

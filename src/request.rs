@@ -17,6 +17,7 @@
 use std::fs;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
 use reqwest::header::{HeaderValue, USER_AGENT};
@@ -34,6 +35,12 @@ pub struct Request {
     creds: (Option<String>, Option<String>),
     /// `-a v1` is plain HTTP. Login stays refused until the operator sets this.
     allow_cleartext: bool,
+    /// Certificate checks are off, so the token cache must not be read or written.
+    skip_token_cache: bool,
+    /// Bearer from a login while verification is off. Clones share it for the
+    /// rest of the process. It is not written to the token cache, and a token
+    /// already in that cache is not copied here.
+    bearer: Arc<Mutex<Option<String>>>,
     inner: reqwest::Request,
     multipart: Option<Form>,
 }
@@ -56,6 +63,8 @@ impl Request {
             ver,
             creds,
             allow_cleartext: false,
+            skip_token_cache: false,
+            bearer: Arc::new(Mutex::new(None)),
             inner,
             multipart: None,
         })
@@ -64,6 +73,11 @@ impl Request {
     /// The operator passed `--allow-cleartext-auth` and accepts a v1 login.
     pub fn allow_cleartext_auth(&mut self) {
         self.allow_cleartext = true;
+    }
+
+    /// Verification is off for this run. Do not read or write the token cache.
+    pub fn skip_token_cache(&mut self) {
+        self.skip_token_cache = true;
     }
 
     /// A fresh request against the same host, carrying the headers already set.
@@ -82,6 +96,8 @@ impl Request {
             ver: self.ver,
             creds: self.creds.clone(),
             allow_cleartext: self.allow_cleartext,
+            skip_token_cache: self.skip_token_cache,
+            bearer: Arc::clone(&self.bearer),
             inner,
             multipart: None,
         }
@@ -146,7 +162,7 @@ impl Request {
             cfg!(feature = "localhost") && !authenticated,
             &self.host,
             self.creds.0.is_some() || self.creds.1.is_some(),
-            || get_cached_token(&self.host, self.ver).is_some(),
+            || read_cached_token(&self.host, self.ver, self.skip_token_cache).is_some(),
             || read_local_token(Path::new(LOCAL_TOKEN_PATH)),
         );
         let as_post = sent_as_post(self.inner.method(), self.inner.url());
@@ -166,6 +182,11 @@ impl Request {
             if authenticated {
                 let token = self.get_bearer_token(&client).await?;
                 builder = builder.bearer_auth(token);
+            } else if let Some(token) = self.session_bearer() {
+                // The localhost build starts unauthenticated. A bearer this
+                // process already obtained is sent as-is, so a progress poll
+                // does not log in again.
+                builder = builder.bearer_auth(token);
             } else if let Some(token) = &local_token {
                 builder = builder.bearer_auth(token);
             }
@@ -180,7 +201,11 @@ impl Request {
             } else if resp.status() == StatusCode::UNAUTHORIZED
                 && retry_after_unauthorized(retried_unauthorized, body_spent)
             {
-                delete_cached_token(&self.host, self.ver);
+                delete_cached_token(&self.host, self.ver, self.skip_token_cache);
+                // The bearer just sent was refused. Drop it so this retry
+                // logs in again. The cache file is still left in place while
+                // verification is off.
+                self.clear_session_bearer();
                 local_token = None;
                 authenticated = true;
                 retried_unauthorized = true;
@@ -192,35 +217,60 @@ impl Request {
         Ok(resp)
     }
 
-    async fn get_bearer_token(&mut self, client: &Client) -> Result<String> {
-        // If either credentials are supplied, use them
-        if self.creds.0.is_some() || self.creds.1.is_some() {
-            return request_token(
-                &self.host,
-                self.ver,
-                &self.creds,
-                client,
-                self.allow_cleartext,
-            )
-            .await;
-        }
-
-        // Else, try retrieving cached token from a file. A token is never
-        // read for plain HTTP: the cache is per https host, and an http
-        // request must not present it.
-        if let Some(token) = get_cached_token(&self.host, self.ver) {
+    async fn get_bearer_token(&self, client: &Client) -> Result<String> {
+        // Verification is off: the bearer from this process is reused. It was
+        // issued by this run, so it is not a token read from the cache.
+        if let Some(token) = self.session_bearer() {
             return Ok(token);
         }
 
-        // If it doesn't exist, ask on an interactive prompt
-        request_token(
+        // Credentials skip the cache. Otherwise try the file, then prompt.
+        // A token is never read for plain HTTP: the cache is per https host,
+        // and an http request must not present it. While verification is off
+        // the cache is not read either.
+        if self.creds.0.is_none() && self.creds.1.is_none() {
+            if let Some(token) = read_cached_token(&self.host, self.ver, self.skip_token_cache) {
+                return Ok(token);
+            }
+        }
+
+        let token = request_token(
             &self.host,
             self.ver,
             &self.creds,
             client,
             self.allow_cleartext,
+            self.skip_token_cache,
         )
-        .await
+        .await?;
+        self.remember_session_bearer(&token);
+        Ok(token)
+    }
+
+    /// `None` on a verified run, which still uses the token cache, and until
+    /// this process has logged in while verification is off.
+    fn session_bearer(&self) -> Option<String> {
+        if !self.skip_token_cache {
+            return None;
+        }
+        self.bearer
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    fn remember_session_bearer(&self, token: &str) {
+        if !self.skip_token_cache {
+            return;
+        }
+        *self.bearer.lock().unwrap_or_else(|err| err.into_inner()) = Some(token.to_owned());
+    }
+
+    fn clear_session_bearer(&self) {
+        if !self.skip_token_cache {
+            return;
+        }
+        *self.bearer.lock().unwrap_or_else(|err| err.into_inner()) = None;
     }
 
     pub fn url(&self) -> &Url {
@@ -242,6 +292,8 @@ impl Request {
             ver: self.ver,
             creds: self.creds.clone(),
             allow_cleartext: self.allow_cleartext,
+            skip_token_cache: self.skip_token_cache,
+            bearer: Arc::clone(&self.bearer),
             inner,
             multipart: None,
         }
@@ -325,18 +377,38 @@ fn retry_after_unauthorized(already_retried: bool, body_spent: bool) -> bool {
     !already_retried && !body_spent
 }
 
-fn get_cached_token(host: &str, ver: ApiVersion) -> Option<String> {
-    if ver == ApiVersion::V1 {
+/// Printed once, from `main`, on every `--insecure` / `TPI_INSECURE` run.
+pub(crate) const INSECURE_WARNING: &str = "warning: --insecure skips certificate verification, so this run does not reuse or store a login token";
+
+/// `skip` is set while certificate verification is off. The saved token must
+/// not be sent to a host we have not authenticated, and a token learned from
+/// that host must not be stored for a later verified run.
+fn read_cached_token(host: &str, ver: ApiVersion, skip: bool) -> Option<String> {
+    if skip || ver == ApiVersion::V1 {
         return None;
     }
     let path = token_file(host, ver)?;
+    read_token_file(&path, false)
+}
+
+fn read_token_file(path: &Path, skip: bool) -> Option<String> {
+    if skip {
+        return None;
+    }
     fs::read_to_string(path).ok()
 }
 
-fn delete_cached_token(host: &str, ver: ApiVersion) {
+fn delete_cached_token(host: &str, ver: ApiVersion, skip: bool) {
     if let Some(path) = token_file(host, ver) {
-        let _ = fs::remove_file(path);
+        remove_token_file(&path, skip);
     }
+}
+
+fn remove_token_file(path: &Path, skip: bool) {
+    if skip {
+        return;
+    }
+    let _ = fs::remove_file(path);
 }
 
 /// None when there is no cache directory. The token is not written to `.`.
@@ -354,6 +426,7 @@ async fn request_token(
     creds: &(Option<String>, Option<String>),
     client: &Client,
     allow_cleartext: bool,
+    skip_token_cache: bool,
 ) -> Result<String> {
     // Before the prompt and before the POST. A refusal that still asked for
     // the password, or still sent it, would miss the point.
@@ -367,8 +440,10 @@ async fn request_token(
         .expect("URL cannot be a base")
         .push("authenticate");
 
-    // Save token to a file only if credentials weren't supplied from the command line
-    let save_token = creds.0.is_none() && creds.1.is_none();
+    // Save token to a file only if credentials weren't supplied from the command line.
+    // Never while verification is off: that token would be reused on a later,
+    // verified, run.
+    let save_token = !skip_token_cache && creds.0.is_none() && creds.1.is_none();
 
     let (username, password) = match creds.clone() {
         (Some(username), Some(password)) => (username, password),
@@ -400,8 +475,12 @@ async fn request_token(
             let token = get_param(&json, "id")?;
 
             if save_token {
-                if let Err(e) = cache_token(host, ver, &token) {
-                    println!("Warning: the token was not cached: {e:#}");
+                if let Err(e) = cache_token(host, ver, &token, skip_token_cache) {
+                    // stderr, so `tpi --json` stays a single JSON value.
+                    // A skipped cache is not a failure and does not warn.
+                    if !skip_token_cache {
+                        eprintln!("Warning: the token was not cached: {e:#}");
+                    }
                 }
             }
 
@@ -452,13 +531,29 @@ fn get_param(results: &serde_json::Value, key: &str) -> Result<String> {
         .to_owned())
 }
 
-fn cache_token(host: &str, ver: ApiVersion, token: &str) -> Result<()> {
-    cache_token_in(
+fn cache_token(host: &str, ver: ApiVersion, token: &str, skip: bool) -> Result<()> {
+    store_cached_token(
         dirs::cache_dir().as_deref(),
         ver,
         &token_endpoint(host, ver),
         token,
+        skip,
     )
+}
+
+/// `Ok` and no file when `skip` is set. Callers must not treat that as a
+/// failure: the token was deliberately not written.
+fn store_cached_token(
+    root: Option<&Path>,
+    ver: ApiVersion,
+    key: &str,
+    token: &str,
+    skip: bool,
+) -> Result<()> {
+    if skip {
+        return Ok(());
+    }
+    cache_token_in(root, ver, key, token)
 }
 
 fn cache_token_in(root: Option<&Path>, ver: ApiVersion, key: &str, token: &str) -> Result<()> {
@@ -536,6 +631,34 @@ mod tests {
             ua(&req.to_path(Method::POST, "about", None).unwrap()),
             "TPI (test)"
         );
+    }
+
+    #[test]
+    fn an_unverified_run_does_not_read_or_write_or_delete_the_token() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("tpi-insecure-{}-{n}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let key = token_endpoint("board.local", ApiVersion::V1_1);
+        let path = token_file_at(&root, &key);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "secret").unwrap();
+
+        assert!(read_token_file(&path, true).is_none());
+        assert_eq!(read_token_file(&path, false).as_deref(), Some("secret"));
+
+        store_cached_token(Some(&root), ApiVersion::V1_1, &key, "new-secret", true).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "secret");
+
+        remove_token_file(&path, true);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "secret");
+        remove_token_file(&path, false);
+        assert!(!path.exists());
+
+        assert!(INSECURE_WARNING.contains("--insecure"));
+        assert!(INSECURE_WARNING.contains("token"));
+        let _ = std::fs::remove_dir_all(&root);
     }
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
@@ -619,7 +742,7 @@ mod tests {
 
     #[test]
     fn http_never_reads_or_writes_a_token_and_no_cache_dir_means_no_file() {
-        assert!(get_cached_token("board.local", ApiVersion::V1).is_none());
+        assert!(read_cached_token("board.local", ApiVersion::V1, false).is_none());
         assert!(cache_token_in(None, ApiVersion::V1, "http://board.local:80", "secret").is_ok());
         let error = cache_token_in(None, ApiVersion::V1_1, "https://board.local:443", "secret")
             .unwrap_err();
@@ -924,6 +1047,109 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("/authenticate")),
             "an opted-in login does request /authenticate, saw {allowed_calls:?}"
+        );
+    }
+
+    /// Records each request line and, when present, the Authorization value.
+    fn board_issuing(token: &str) -> (String, Arc<Mutex<Vec<String>>>) {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let issued = token.to_owned();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut length = 0usize;
+                let mut authorization = None;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = header.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().unwrap();
+                        } else if name.eq_ignore_ascii_case("authorization") {
+                            authorization = Some(value.trim().to_owned());
+                        }
+                    }
+                }
+                let mut body = vec![0u8; length];
+                reader.read_exact(&mut body).unwrap();
+                let line = line.trim().to_owned();
+                // The localhost build sends the first request with no bearer.
+                // A 401 is what makes that build log in, so two sends can
+                // show that the issued bearer is reused.
+                let (status, body) = if line.contains("/authenticate") {
+                    ("200 OK", format!(r#"{{"id":"{issued}"}}"#))
+                } else if authorization.is_none() {
+                    ("401 Unauthorized", "login required".to_owned())
+                } else {
+                    ("200 OK", r#"{"response":[{"result":"ok"}]}"#.to_owned())
+                };
+                let mut recorded = log.lock().unwrap();
+                recorded.push(line);
+                if let Some(authorization) = authorization {
+                    recorded.push(format!("authorization: {authorization}"));
+                }
+                drop(recorded);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (host, seen)
+    }
+
+    #[tokio::test]
+    async fn two_insecure_sends_authenticate_once() {
+        let (host, seen) = board_issuing("fresh");
+        let creds = (Some("root".to_owned()), Some("secret".to_owned()));
+        let mut request = Request::new(host, ApiVersion::V1, creds, "test").unwrap();
+        request.allow_cleartext_auth();
+        request.skip_token_cache();
+        request
+            .url_mut()
+            .query_pairs_mut()
+            .append_pair("opt", "get")
+            .append_pair("type", "info");
+
+        // Flash progress clones the handler's request and sends that. A
+        // second call built with `to_get` is the other way a run sends twice.
+        let first = request.clone().send(Client::new()).await.unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let second = request.to_get().unwrap().send(Client::new()).await.unwrap();
+        assert_eq!(second.status(), StatusCode::OK);
+
+        let lines = seen.lock().unwrap().clone();
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("/authenticate"))
+                .count(),
+            1,
+            "{lines:?}"
+        );
+        let bearers: Vec<_> = lines
+            .iter()
+            .filter(|line| line.starts_with("authorization:"))
+            .cloned()
+            .collect();
+        // The value just issued, not a token that was already on disk.
+        assert_eq!(
+            bearers,
+            [
+                "authorization: Bearer fresh".to_string(),
+                "authorization: Bearer fresh".to_string(),
+            ]
         );
     }
 }
