@@ -17,9 +17,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- **The release has a file for Intel Macs again.** v3.1.1 has none, because
-  GitHub had no free Intel Mac for the second of two Mac builds. Both are one
-  build now.
+- **A release no longer waits for a Mac.** GitHub sometimes has no free Mac
+  machine for hours. The Linux and Windows files are published without it, and
+  the two Mac files are added when there is one, usually within a day. This is
+  also how v3.1.1 gets its missing file for Intel Macs.
 
 ## [v3.1.1] — 2026-12-24
 

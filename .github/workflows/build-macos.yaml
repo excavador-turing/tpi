@@ -1,0 +1,85 @@
+# Builds both macOS programs. release.yml calls it for a new release, and
+# mac-files.yaml for a release that went out without them.
+#
+# One job for both, so one free machine is enough. They were two jobs until
+# v3.1.1, which went out without a file for Intel Macs: the arm64 job got a
+# machine, the other one waited 15 minutes twice and GitHub gave up on it.
+#
+# macos-15-intel, because the Apple silicon image (macos-15) had no free machine
+# three times in a row on 2026-12-24. It is GitHub's last Intel image and goes
+# away in autumn 2027. Then this job moves to an Apple silicon image, which
+# builds both as well.
+name: Build macOS
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: What to build
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: both architectures
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Install Toolchain
+        uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Build
+        run: |
+          set -eu
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --target "$target"
+          done
+
+      # The architecture, and a signature that holds: macOS kills an arm64
+      # program that has none. Only the Intel one can run on this machine.
+      - name: macOS binaries
+        run: |
+          set -eu
+          check() {
+            bin="target/$1/release/tpi"
+            got=$(lipo -archs "$bin")
+            echo "$bin: $got"
+            [ "$got" = "$2" ] || { echo "::error::$bin is $got, expected $2"; exit 1; }
+          }
+          check aarch64-apple-darwin arm64
+          codesign --verify --verbose target/aarch64-apple-darwin/release/tpi
+          check x86_64-apple-darwin x86_64
+          target/x86_64-apple-darwin/release/tpi --version
+
+      - name: Create archives
+        run: |
+          set -eu
+          for TARGET in aarch64-apple-darwin x86_64-apple-darwin; do
+            export TARGET srcdir=. pkgdir="/tmp/pkg-$TARGET"
+            mkdir -p "$pkgdir"
+            bash -e scripts/ci/install
+            tar -czf "tpi-$TARGET.tar.gz" -C "$pkgdir" .
+          done
+
+      - name: Upload Archive (arm64)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: aarch64-apple-darwin
+          path: tpi-aarch64-apple-darwin.tar.gz
+          if-no-files-found: error
+
+      - name: Upload Archive (Intel)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: x86_64-apple-darwin
+          path: tpi-x86_64-apple-darwin.tar.gz
+          if-no-files-found: error
