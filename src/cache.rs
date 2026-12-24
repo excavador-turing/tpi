@@ -57,6 +57,20 @@ pub(crate) fn private_dir(path: &Path) -> Result<()> {
     }
 }
 
+/// `<cache>/tpi/<kind>/<hex(key)>`. Tokens and pins share this layout.
+pub(crate) fn cache_path(root: &Path, kind: &str, key: &str) -> std::path::PathBuf {
+    root.join("tpi").join(kind).join(hex::encode(key))
+}
+
+/// A fresh directory under the system temp dir, named `tpi-<name>-<pid>`.
+#[cfg(test)]
+pub(crate) fn scratch(name: &str) -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!("tpi-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir(&root).expect("a scratch directory");
+    root
+}
+
 /// Write mode 0600 to a fresh temporary name, then rename it over `path`.
 /// `create_new` refuses an existing name, link or not, and the rename
 /// replaces a link at `path` rather than writing through it.

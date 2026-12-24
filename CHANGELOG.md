@@ -15,6 +15,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **A legacy call, the y/N prompt, a cache path and `--json` each exist once.**
+  `fork::get` and `fork::set` are `fork::call` with `opt`. Tokens and pins
+  share `cache::cache_path`. `--json` prints through `printed_json`. The
+  address command still checks the daemon version first; the switch does not,
+  and its path calls still rely on the board's answer.
+
 ## [v3.0.0] — 2026-12-24
 
 Safer logins, and failures that exit non-zero. This release is
