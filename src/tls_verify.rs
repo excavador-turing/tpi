@@ -361,7 +361,7 @@ fn describe(target: &Target, failure: &Failure) -> String {
 }
 
 fn pin_file(root: &Path, key: &str) -> PathBuf {
-    root.join("tpi").join("pins").join(hex::encode(key))
+    crate::cache::cache_path(root, "pins", key)
 }
 
 fn read_pin(path: &Path) -> Result<Option<StoredPin>> {
@@ -517,10 +517,7 @@ mod tests {
         "e19817d2be6a5c247499746fbbf652aa29b33d6175c3ac96831cce41d9f89e50";
 
     fn scratch(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("tpi-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir(&root).unwrap();
-        root
+        crate::cache::scratch(name)
     }
 
     fn target(root: &Path) -> Target {

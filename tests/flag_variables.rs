@@ -1,6 +1,7 @@
 //! The README and the upgrade notes say `TPI_INSECURE=1` and
-//! `TPI_ALLOW_CLEARTEXT_AUTH=1`. clap's default for a flag takes only `true`
-//! and `false`, and then refuses every command while `1` is exported.
+//! `TPI_ALLOW_CLEARTEXT_AUTH=1`, and `TPI_OUTPUT_JSON=1` is what a user would
+//! try. clap's default for a flag takes only `true` and `false`, and then
+//! refuses every command while `1` is exported.
 
 use std::process::{Command, Stdio};
 
@@ -12,6 +13,7 @@ fn stderr_with(variable: &str, value: &str) -> String {
         .args(["--user", "root", "--password", "secret", "info"])
         .env_remove("TPI_INSECURE")
         .env_remove("TPI_ALLOW_CLEARTEXT_AUTH")
+        .env_remove("TPI_OUTPUT_JSON")
         .env("NO_PROXY", "*")
         .env(variable, value)
         .stdin(Stdio::null())
@@ -23,7 +25,11 @@ fn stderr_with(variable: &str, value: &str) -> String {
 
 #[test]
 fn a_flag_variable_accepts_one() {
-    for variable in ["TPI_INSECURE", "TPI_ALLOW_CLEARTEXT_AUTH"] {
+    for variable in [
+        "TPI_INSECURE",
+        "TPI_ALLOW_CLEARTEXT_AUTH",
+        "TPI_OUTPUT_JSON",
+    ] {
         for value in ["1", "0", "true", "false"] {
             let stderr = stderr_with(variable, value);
             assert!(

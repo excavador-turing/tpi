@@ -375,6 +375,12 @@ impl LegacyHandler {
         Ok(())
     }
 
+    /// `opt=set`, `type=firmware` and `file`. Both uploads send these; v1.1
+    /// adds `length` on the same query, then `park` and `sha256` when asked.
+    fn firmware_set_pairs(file: &str) -> [(&str, &str); 3] {
+        [("opt", "set"), ("type", "firmware"), ("file", file)]
+    }
+
     async fn handle_firmware(
         &mut self,
         path: &Path,
@@ -396,22 +402,22 @@ impl LegacyHandler {
             // Opt out of the global request/response handler as we implement an
             // alternative flow here.
             self.skip_request = true;
-            self.request
-                .url_mut()
-                .query_pairs_mut()
-                .append_pair("opt", "set")
-                .append_pair("type", "firmware")
-                .append_pair("file", &file_name);
+            {
+                let mut query = self.request.url_mut().query_pairs_mut();
+                for (key, value) in Self::firmware_set_pairs(&file_name) {
+                    query.append_pair(key, value);
+                }
+            }
             self.handle_file_upload_v1(&mut file, file_name).await
         } else {
             self.skip_request = true;
-            self.request
-                .url_mut()
-                .query_pairs_mut()
-                .append_pair("opt", "set")
-                .append_pair("type", "firmware")
-                .append_pair("file", &file_name)
-                .append_pair("length", &size.to_string());
+            {
+                let mut query = self.request.url_mut().query_pairs_mut();
+                for (key, value) in Self::firmware_set_pairs(&file_name) {
+                    query.append_pair(key, value);
+                }
+                query.append_pair("length", &size.to_string());
+            }
             if park {
                 // The daemon writes the image to the card and stops. Nothing
                 // is staged, so nothing is armed and no reboot is implied.

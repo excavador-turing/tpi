@@ -15,6 +15,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **A legacy call, the y/N prompt, a cache path and `--json` each exist once.**
+  `fork::get` and `fork::set` are `fork::call` with `opt`. Tokens and pins
+  share `cache::cache_path`. `--json` prints through `printed_json`. The
+  address command still checks the daemon version first; the switch does not,
+  and its path calls still rely on the board's answer.
+  ([#45](https://github.com/excavador-turing/tpi/pull/45), thanks
+  [@danste22](https://github.com/danste22))
+
+### Fixed
+
+- **`TPI_OUTPUT_JSON=1` works.** Only `true` and `false` were accepted, and any
+  other value stopped every command, as `TPI_INSECURE=1` did before 3.0.0.
+
 ## [v3.0.0] — 2026-12-24
 
 Safer logins, and failures that exit non-zero. This release is
