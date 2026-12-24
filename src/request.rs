@@ -800,9 +800,63 @@ mod tests {
         assert_eq!(calls, ["GET /api/bmc?opt=get&type=power HTTP/1.1"]);
     }
 
+    /// Like `old_board`, except a request with no bearer is 401. The
+    /// localhost build sends that first request unauthenticated, and the
+    /// 401 is what makes it attempt a login.
+    fn board_that_requires_a_token() -> (String, Arc<Mutex<Vec<String>>>) {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut length = 0usize;
+                let mut authorized = false;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = header.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().unwrap();
+                        } else if name.eq_ignore_ascii_case("authorization")
+                            && !value.trim().is_empty()
+                        {
+                            authorized = true;
+                        }
+                    }
+                }
+                let mut body = vec![0u8; length];
+                reader.read_exact(&mut body).unwrap();
+                let line = line.trim().to_owned();
+                let (status, body) = if line.contains("/authenticate") {
+                    ("200 OK", r#"{"id":"token"}"#)
+                } else if !authorized {
+                    ("401 Unauthorized", "login required")
+                } else {
+                    ("200 OK", r#"{"response":[{"result":"ok"}]}"#)
+                };
+                log.lock().unwrap().push(line);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (host, seen)
+    }
+
     #[tokio::test]
     async fn a_refused_v1_login_does_not_request_authenticate() {
-        let (host, seen) = old_board();
+        let (host, seen) = board_that_requires_a_token();
         let creds = (Some("root".to_owned()), Some("secret".to_owned()));
         // No proxy: a developer HTTP_PROXY would hide whether this process
         // posted to the board standing in for the BMC.

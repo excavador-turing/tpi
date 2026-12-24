@@ -57,6 +57,7 @@ fn handle_one(stream: &mut std::net::TcpStream, log: &Mutex<Vec<String>>) -> std
         return Ok(());
     }
     let mut length = 0usize;
+    let mut authorized = false;
     loop {
         let mut header = String::new();
         if reader.read_line(&mut header)? == 0 {
@@ -68,6 +69,8 @@ fn handle_one(stream: &mut std::net::TcpStream, log: &Mutex<Vec<String>>) -> std
         if let Some((name, value)) = header.split_once(':') {
             if name.eq_ignore_ascii_case("content-length") {
                 length = value.trim().parse().unwrap_or(0);
+            } else if name.eq_ignore_ascii_case("authorization") && !value.trim().is_empty() {
+                authorized = true;
             }
         }
     }
@@ -76,15 +79,19 @@ fn handle_one(stream: &mut std::net::TcpStream, log: &Mutex<Vec<String>>) -> std
         reader.read_exact(&mut body)?;
     }
     let line = line.trim().to_owned();
-    let resp = if line.contains("/authenticate") {
-        r#"{"id":"token"}"#
+    // The localhost build sends the first request with no bearer. A 401 is
+    // what makes that build attempt the login this test is about.
+    let (status, resp) = if line.contains("/authenticate") {
+        ("200 OK", r#"{"id":"token"}"#)
+    } else if !authorized {
+        ("401 Unauthorized", "login required")
     } else {
-        r#"{"response":[{"result":"ok"}]}"#
+        ("200 OK", r#"{"response":[{"result":"ok"}]}"#)
     };
     log.lock().unwrap().push(line);
     write!(
         stream,
-        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp}",
+        "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp}",
         resp.len()
     )?;
     stream.flush()?;
