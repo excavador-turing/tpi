@@ -44,6 +44,8 @@ Nothing reaches a board before a firmware release.
   it alone.
 - The tag is there and the release did not start:
   `gh workflow run release.yml --repo excavador-turing/tpi --ref vX.Y.Z`
+- The release workflow at that tag is itself broken: fix it on `hive`, then
+  `gh workflow run release.yml --repo excavador-turing/tpi -f tag=vX.Y.Z`
 - A bad release: do not move or delete the tag. Fix it and release the next
   patch.
 
