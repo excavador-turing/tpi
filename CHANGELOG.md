@@ -15,6 +15,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **`tpi ... | head -1` no longer panics.** When the reader of its output goes
+  away, `tpi` stops without a message and exits 141, as a program that
+  `SIGPIPE` ended does.
+
 ## [v3.1.0] — 2026-12-24
 
 ### Changed

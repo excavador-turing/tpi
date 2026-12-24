@@ -12,6 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+/// `print!` and `println!` for the whole crate: std's panic when the reader of
+/// stdout has gone, as in `tpi power status | head -1`.
+macro_rules! print {
+    ($($arg:tt)*) => { $crate::write_stdout(format_args!($($arg)*)) };
+}
+macro_rules! println {
+    () => { print!("\n") };
+    ($($arg:tt)*) => { print!("{}\n", format_args!($($arg)*)) };
+}
+
 mod cache;
 mod cli;
 mod fork;
@@ -26,18 +36,33 @@ use crate::legacy_handler::LegacyHandler;
 use clap::CommandFactory;
 use clap_complete::generate;
 use cli::Cli;
-use std::{io, process::ExitCode};
+use std::io::{self, Write};
+use std::process::ExitCode;
+
+fn write_stdout(text: std::fmt::Arguments) {
+    if let Err(error) = io::stdout().write_fmt(text) {
+        if error.kind() == io::ErrorKind::BrokenPipe {
+            // What a shell reports for a program that SIGPIPE ended. Not zero:
+            // the command may not have finished.
+            std::process::exit(141);
+        }
+        panic!("failed printing to stdout: {error}");
+    }
+}
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = cli::parse_from(std::env::args_os()).unwrap_or_else(|error| error.exit());
     if let Some(shell) = cli.gencompletion {
+        // Through a buffer: `generate` panics when a write fails.
+        let mut script = Vec::new();
         generate(
             shell,
             &mut Cli::command(),
             env!("CARGO_PKG_NAME"),
-            &mut io::stdout(),
+            &mut script,
         );
+        print!("{}", String::from_utf8_lossy(&script));
         return ExitCode::SUCCESS;
     }
 
