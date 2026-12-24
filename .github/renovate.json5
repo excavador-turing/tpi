@@ -1,0 +1,27 @@
+// Renovate for tpi. The rules are in BMC-Firmware/.github/renovate-shared.json5:
+// security fixes at once, everything else on Monday, a person merges.
+{
+  $schema: "https://docs.renovatebot.com/renovate-schema.json",
+  extends: ["github>excavador-turing/BMC-Firmware//.github/renovate-shared.json5"],
+
+  // devbox.json is left out on purpose: it is the developer's shell. The Rust
+  // toolchain is not moved by a bot; the shared file says why.
+  enabledManagers: ["github-actions", "cargo"],
+
+  // Off, so a hole in a crate that comes in through ANOTHER crate gets no pull
+  // request. The weekly refresh of the whole Cargo.lock would fix those, but
+  // cargo picks the versions there, and only from Rust 1.100 can it refuse one
+  // published an hour ago. Until the toolchain is there: the `cargo-deny` job
+  // goes red and the Dependabot alert opens, and `cargo update -p <crate>` is
+  // the fix.
+  lockFileMaintenance: { enabled: false },
+
+  packageRules: [
+    {
+      description: "Held at =0.24.0: 0.25 sends an extra Enter to the prompt in PowerShell (748b6a1). Try the prompt on Windows, then move it by hand",
+      matchManagers: ["cargo"],
+      matchPackageNames: ["crossterm"],
+      enabled: false,
+    },
+  ],
+}

@@ -1,0 +1,141 @@
+# Cuts a release: the version, the changelog heading, the commit and the tag.
+# release.yml then builds and publishes it, as it does for a tag pushed by hand.
+#
+# WHO DECIDES.
+#
+#   A patch release: the person who merged the fix. Every night this looks at
+#   CHANGELOG.md, and if [Unreleased] holds only Fixed, Security or
+#   Dependencies, the release goes out without another question.
+#
+#   A minor or a major release: the person who starts this workflow by hand and
+#   picks `minor` or `major`. The nightly run never does that; it says in its
+#   summary that a person is needed.
+#
+# There is no "release" pull request on purpose. With one, approving something
+# that looks like a changelog edit publishes a release, and nobody can tell from
+# the page. Here the two acts above are the only ones.
+#
+# scripts/release.py makes the decision and explains it. RELEASING.md has the
+# short version for people.
+name: Cut release
+
+on:
+  schedule:
+    - cron: "41 1 * * *"
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "auto: a patch, and only for fixes. minor, major: your decision"
+        type: choice
+        options: [auto, patch, minor, major]
+        default: auto
+      dry_run:
+        description: Only say what would happen
+        type: boolean
+        default: false
+
+concurrency:
+  group: cut-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: decide
+    # The nightly run is off until somebody sets the repository variable
+    # AUTO_RELEASE to `true`, and that is also the switch to pause it.
+    if: github.event_name == 'workflow_dispatch' || vars.AUTO_RELEASE == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read # the result of this commit's CI run
+    outputs:
+      go: ${{ steps.ready.outputs.go }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the tags, and the history since the last one
+          persist-credentials: false
+
+      - name: what is there to release
+        id: plan
+        env:
+          BUMP: ${{ inputs.bump || 'auto' }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release.py plan --bump "$BUMP" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: is this commit ready
+        id: ready
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTION: ${{ steps.plan.outputs.action }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          set -eu
+          stop() { echo "$1" | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; }
+          [ "$ACTION" = release ] || exit 0
+          [ "$GITHUB_REF" = refs/heads/hive ] || stop "Not on hive: nothing is released from here."
+          # A pull request was green before the merge; this is the merged tree.
+          ci=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow validation.yml \
+                 --commit "$GITHUB_SHA" --event push --limit 1 \
+                 --json status,conclusion --jq '.[0] | "\(.status) \(.conclusion)"')
+          [ "$ci" = "completed success" ] \
+            || stop "CI on this commit is not green (${ci:-no run}). The next run looks again."
+          [ "$DRY_RUN" != true ] || stop "Dry run: nothing is written."
+          echo "go=true" >> "$GITHUB_OUTPUT"
+
+  cut:
+    name: commit and tag
+    needs: plan
+    if: needs.plan.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # the release commit and its tag
+      actions: write # starts release.yml on the tag
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }} # the commit the plan and CI looked at
+          fetch-depth: 0
+
+      - name: write the version and the changelog heading
+        env:
+          BUMP: ${{ inputs.bump || 'auto' }}
+        run: |
+          set -eu
+          python3 scripts/release.py apply --bump "$BUMP"
+          # Fails if Cargo.lock no longer agrees with the manifest.
+          cargo metadata --locked --format-version 1 > /dev/null
+          git --no-pager diff
+
+      # One atomic push of the commit and the tag. If hive moved in the
+      # meantime both are refused and nothing is released; run it again.
+      - name: commit, tag, push
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -eu
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -q -a -m "$TAG" -m "Cut by .github/workflows/cut-release.yaml; CHANGELOG.md says what is in it."
+          git tag -a "$TAG" -m "$TAG"
+          git push --atomic origin HEAD:refs/heads/hive "refs/tags/$TAG"
+
+      # GitHub starts no workflow for a tag pushed with the job's own token, so
+      # that workflows cannot start each other in a circle. workflow_dispatch is
+      # the documented exception, so this needs no personal token and no app.
+      - name: start the release workflow on the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -eu
+          if ! gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG"; then
+            echo "::error::$TAG is pushed and its release did not start. Run: gh workflow run release.yml --repo $GITHUB_REPOSITORY --ref $TAG"
+            exit 1
+          fi
+          echo "Tagged $TAG and started release.yml on it." >> "$GITHUB_STEP_SUMMARY"

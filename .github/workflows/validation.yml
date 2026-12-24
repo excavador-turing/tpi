@@ -61,3 +61,12 @@ jobs:
         with:
           rustflags: ""
       - run: cargo test --all-features
+
+  # The script that decides what a release is (cut-release.yaml runs it with a
+  # token that can push). Its tests make small repositories and need nothing
+  # but git and python.
+  release-script:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: python3 scripts/test_release.py
