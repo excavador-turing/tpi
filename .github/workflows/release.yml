@@ -4,6 +4,11 @@ name: Build and Release Pipeline
 # and after the default branch became `hive`, it meant nothing at all: the
 # workflow could no longer fire, so v1.1.0 was tagged and produced no
 # binaries.
+#
+# The tag comes from a person or from cut-release.yaml, which says who decided.
+# That workflow pushes its tag with the job's own token, and GitHub starts
+# nothing for such a push, so it starts this one with workflow_dispatch ON THE
+# TAG. Started by hand on a branch, this builds everything and releases nothing.
 on:
   push:
     tags: ["v*"]
