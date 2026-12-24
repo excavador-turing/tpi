@@ -301,7 +301,9 @@ pub async fn get(
         }
     }
 
-    unwrap(req, client, label_of(pairs), None).await
+    unwrap(req, client, label_of(pairs), None)
+        .await
+        .map(crate::sanitize::json)
 }
 
 /// One `opt=set` against the legacy API.
@@ -320,7 +322,9 @@ pub async fn set(
         }
     }
 
-    unwrap(req, client, label_of(pairs), None).await
+    unwrap(req, client, label_of(pairs), None)
+        .await
+        .map(crate::sanitize::json)
 }
 
 /// What to call this request when it fails. The legacy API names its
@@ -368,7 +372,9 @@ pub async fn call_path(
     what: &str,
 ) -> Result<serde_json::Value> {
     let req = request.to_path(method, path, body)?;
-    unwrap(req, client, what, Some(path)).await
+    unwrap(req, client, what, Some(path))
+        .await
+        .map(crate::sanitize::json)
 }
 
 /// The board is still on the password it shipped with.

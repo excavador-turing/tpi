@@ -19,6 +19,7 @@ mod fork_cmd;
 mod legacy_handler;
 mod prompt;
 mod request;
+mod sanitize;
 mod tls_verify;
 
 use crate::legacy_handler::LegacyHandler;
@@ -47,7 +48,9 @@ async fn main() -> ExitCode {
             // `tpi --json ... | jq` and shows up as a parse failure instead.
             // The whole chain: reqwest's own text is "error sending request
             // for url (...)", and the cause is in its sources.
-            eprintln!("{e:#}");
+            // Server text inside the error (a non-JSON body, `response.text()`,
+            // a 403) is stripped here, once, so it cannot rewrite the terminal.
+            eprintln!("{}", crate::sanitize::strip_controls(&format!("{e:#}")));
             ExitCode::FAILURE
         }
     }
