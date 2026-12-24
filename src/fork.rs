@@ -868,7 +868,7 @@ mod tests {
     }
 
     /// `opt` and the pairs are the query. A set is posted; the wrapper's
-    /// `result` is what comes back.
+    /// `result` is what comes back, without the control characters in it.
     #[tokio::test]
     async fn call_sends_opt_and_the_pairs_and_returns_the_result() {
         use std::io::{BufRead, BufReader, Read, Write};
@@ -903,7 +903,7 @@ mod tests {
                 let payload = if line.contains("/authenticate") {
                     r#"{"id":"token"}"#
                 } else {
-                    r#"{"response":[{"result":"ok"}]}"#
+                    r#"{"response":[{"result":"o\u001bk"}]}"#
                 };
                 log.lock().unwrap().push(line);
                 let _ = write!(

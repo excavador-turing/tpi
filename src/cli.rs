@@ -89,7 +89,7 @@ pub struct Cli {
     pub password_stdin: bool,
 
     /// Print results formatted as JSON
-    #[arg(long, global = true, env = "TPI_OUTPUT_JSON")]
+    #[arg(long, global = true, env = "TPI_OUTPUT_JSON", value_parser = clap::builder::BoolishValueParser::new())]
     pub json: bool,
 
     /// Do not check the server certificate. Without this, verification is on,
