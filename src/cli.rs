@@ -90,7 +90,7 @@ pub struct Cli {
     /// Do not check the server certificate. Without this, verification is on,
     /// and a self-signed board is accepted once its fingerprint is given with
     /// `--pin`.
-    #[arg(long, global = true, env = "TPI_INSECURE")]
+    #[arg(long, global = true, env = "TPI_INSECURE", value_parser = clap::builder::BoolishValueParser::new())]
     pub insecure: bool,
 
     /// SHA-256 fingerprint of the board's certificate. Compare it first with
@@ -110,7 +110,7 @@ pub struct Cli {
     /// Send the username and password over plain HTTP. `-a v1` refuses to log
     /// in without this, because that API has no TLS. When it is set, tpi warns
     /// on stderr before it prompts or posts. v1.1 over HTTPS does not need it.
-    #[arg(long, global = true, env = "TPI_ALLOW_CLEARTEXT_AUTH")]
+    #[arg(long, global = true, env = "TPI_ALLOW_CLEARTEXT_AUTH", value_parser = clap::builder::BoolishValueParser::new())]
     pub allow_cleartext_auth: bool,
 
     #[arg(short, name = "gen completion", exclusive = true)]

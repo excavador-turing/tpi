@@ -109,6 +109,7 @@ fn run_tpi(port: u16, allow_cleartext: bool) -> Run {
         .arg("v1")
         .arg("--user")
         .arg("root")
+        .arg("--password-stdin")
         .arg("--json");
     if allow_cleartext {
         cmd.arg("--allow-cleartext-auth");
@@ -133,17 +134,21 @@ fn run_tpi(port: u16, allow_cleartext: bool) -> Run {
     ] {
         cmd.env_remove(key);
     }
-    cmd.env("TPI_PASSWORD", "secret");
     cmd.env("NO_PROXY", "*");
     cmd.env("no_proxy", "*");
     finish(cmd)
 }
 
 fn finish(mut cmd: Command) -> Run {
-    cmd.stdin(Stdio::null())
+    // The password goes through stdin: `--password` and TPI_PASSWORD print a
+    // warning of their own, and stderr is what this test compares.
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn().expect("spawn tpi");
+    let mut stdin = child.stdin.take().expect("stdin");
+    stdin.write_all(b"secret\n").expect("write the password");
+    drop(stdin);
     let mut stdout = child.stdout.take().expect("stdout");
     let mut stderr = child.stderr.take().expect("stderr");
     let stdout_handle = std::thread::spawn(move || {

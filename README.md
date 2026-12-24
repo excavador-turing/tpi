@@ -66,13 +66,14 @@ when either is used: the flag is visible to `ps`, and an inline assignment is
 kept in the shell history. A script should use one of these instead:
 
 ```shell
-tpi --password-file ~/.config/tpi-password info
-printf '%s\n' "$PASSWORD" | tpi --password-stdin info
+tpi --user root --password-file ~/.config/tpi-password info
+printf '%s\n' "$PASSWORD" | tpi --user root --password-stdin info
 ```
 
 The file must be readable only by its owner. A file that is group- or
 world-readable is refused. `--password`, `--password-file` and
-`--password-stdin` cannot be combined.
+`--password-stdin` cannot be combined, and an exported `TPI_PASSWORD` counts as
+`--password`, so unset it first. Without `--user`, tpi asks for the user name.
 
 ## Installation
 
