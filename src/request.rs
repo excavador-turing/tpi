@@ -375,7 +375,7 @@ async fn request_token(
     match resp.status() {
         StatusCode::OK => {
             let json = resp.json::<serde_json::Value>().await?;
-            let token = get_param(&json, "id");
+            let token = get_param(&json, "id")?;
 
             if save_token {
                 if let Err(e) = cache_token(host, ver, &token) {
@@ -395,13 +395,13 @@ async fn request_token(
     }
 }
 
-fn get_param(results: &serde_json::Value, key: &str) -> String {
-    results
+fn get_param(results: &serde_json::Value, key: &str) -> Result<String> {
+    Ok(results
         .get(key)
-        .unwrap_or_else(|| panic!("API error: Expected `{key}` attribute"))
+        .with_context(|| format!("API error: Expected `{key}` attribute"))?
         .as_str()
-        .unwrap_or_else(|| panic!("API error: `{key}` value is not a string"))
-        .to_owned()
+        .with_context(|| format!("API error: `{key}` value is not a string"))?
+        .to_owned())
 }
 
 fn cache_token(host: &str, ver: ApiVersion, token: &str) -> Result<()> {
@@ -721,5 +721,17 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(calls, ["GET /api/bmc?opt=get&type=power HTTP/1.1"]);
+    }
+
+    #[test]
+    fn a_missing_or_mistyped_parameter_is_an_error() {
+        let missing = get_param(&serde_json::json!({}), "id").unwrap_err();
+        assert!(missing.to_string().contains("id"), "{missing}");
+        let wrong = get_param(&serde_json::json!({"id": 1}), "id").unwrap_err();
+        assert!(wrong.to_string().contains("not a string"), "{wrong}");
+        assert_eq!(
+            get_param(&serde_json::json!({"id": "token"}), "id").unwrap(),
+            "token"
+        );
     }
 }
