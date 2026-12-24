@@ -15,6 +15,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [v3.1.1] — 2026-12-24
+
 ### Fixed
 
 - **`tpi ... | head -1` no longer panics.** When the reader of its output goes
