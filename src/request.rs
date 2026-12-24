@@ -58,6 +58,26 @@ impl Request {
         })
     }
 
+    /// A fresh request against the same host, carrying the headers already set.
+    ///
+    /// `to_post` used to build a bare request and drop the User-Agent that
+    /// `new` had set. Login and the v1 upload post through the client
+    /// directly; this is the path every constructor that starts from an
+    /// existing request uses, so the header cannot be forgotten again.
+    fn derive(&self, method: Method, url: Url) -> Self {
+        let mut inner = reqwest::Request::new(method, url);
+        if let Some(ua) = self.inner.headers().get(USER_AGENT) {
+            inner.headers_mut().insert(USER_AGENT, ua.clone());
+        }
+        Self {
+            host: self.host.clone(),
+            ver: self.ver,
+            creds: self.creds.clone(),
+            inner,
+            multipart: None,
+        }
+    }
+
     /// A fresh GET against the same host and credentials.
     ///
     /// `send` consumes the request, so a command that needs more than one
@@ -65,31 +85,12 @@ impl Request {
     /// each from here rather than reusing one.
     pub fn to_get(&self) -> Result<Self> {
         let url = url_from_host(&self.host, self.ver.scheme())?;
-        let mut inner = reqwest::Request::new(Method::GET, url);
-        if let Some(ua) = self.inner.headers().get(USER_AGENT) {
-            inner.headers_mut().insert(USER_AGENT, ua.clone());
-        }
-
-        Ok(Self {
-            host: self.host.clone(),
-            ver: self.ver,
-            creds: self.creds.clone(),
-            inner,
-            multipart: None,
-        })
+        Ok(self.derive(Method::GET, url))
     }
 
     pub fn to_post(&self) -> Result<Self> {
         let url = url_from_host(&self.host, self.ver.scheme())?;
-        let inner = reqwest::Request::new(Method::POST, url);
-
-        Ok(Self {
-            host: self.host.clone(),
-            ver: self.ver,
-            creds: self.creds.clone(),
-            inner,
-            multipart: None,
-        })
+        Ok(self.derive(Method::POST, url))
     }
 
     /// A request against one of the fork's own paths, with an optional JSON
@@ -111,28 +112,19 @@ impl Request {
         let mut url = url_from_host(&self.host, self.ver.scheme())?;
         url.set_path(&format!("api/bmc/{path}"));
 
-        let mut inner = reqwest::Request::new(method, url);
-        if let Some(ua) = self.inner.headers().get(USER_AGENT) {
-            inner.headers_mut().insert(USER_AGENT, ua.clone());
-        }
+        let mut built = self.derive(method, url);
         if let Some(body) = body {
-            inner.headers_mut().insert(
+            built.inner.headers_mut().insert(
                 reqwest::header::CONTENT_TYPE,
                 HeaderValue::from_static("application/json"),
             );
             // Serialised into bytes rather than streamed, because `send`
             // clones the request to retry it once without a token, and a
             // streaming body cannot be cloned.
-            *inner.body_mut() = Some(serde_json::to_vec(body)?.into());
+            *built.inner.body_mut() = Some(serde_json::to_vec(body)?.into());
         }
 
-        Ok(Self {
-            host: self.host.clone(),
-            ver: self.ver,
-            creds: self.creds.clone(),
-            inner,
-            multipart: None,
-        })
+        Ok(built)
     }
 
     pub fn set_multipart(&mut self, form: Form) {
@@ -442,7 +434,36 @@ fn cache_token_at(root: &Path, key: &str, token: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reqwest::header::USER_AGENT;
+    use reqwest::Method;
     use std::io::{BufRead, BufReader, Read, Write};
+
+    #[test]
+    fn every_constructor_copies_the_user_agent() {
+        let req = Request::new(
+            "board.local".into(),
+            ApiVersion::V1_1,
+            (None, None),
+            "TPI (test)",
+        )
+        .unwrap();
+        let ua = |request: &Request| {
+            request
+                .headers()
+                .get(USER_AGENT)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(ua(&req), "TPI (test)");
+        assert_eq!(ua(&req.to_get().unwrap()), "TPI (test)");
+        assert_eq!(ua(&req.to_post().unwrap()), "TPI (test)");
+        assert_eq!(
+            ua(&req.to_path(Method::POST, "about", None).unwrap()),
+            "TPI (test)"
+        );
+    }
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 

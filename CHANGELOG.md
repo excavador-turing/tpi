@@ -34,6 +34,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Unexpected legacy payloads are errors instead of panics.** A missing key,
   a value of the wrong type, or an empty array used to abort with a backtrace.
   `tpi uart get` does that when a node's serial port failed to open.
+- **Login, upload and other posts send the tpi User-Agent.** `Request::new`
+  set it, and `to_post` built a fresh request without copying it. The v1
+  upload and the login post went out with the client directly and sent none.
+  One constructor now copies the header, and the client carries it as its
+  default.
+- **A refused v1 upload exits non-zero.** The response status was discarded
+  and the command returned success.
 
 ### Security
 
