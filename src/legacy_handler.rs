@@ -19,6 +19,7 @@ use crate::cli::{
 use crate::cli::{FlashArgs, UsbCmd};
 use crate::fork_cmd;
 use crate::request::Request;
+use crate::sanitize::strip_controls;
 use crate::tls_verify;
 use anyhow::{bail, ensure, Context};
 use indicatif::{HumanBytes, ProgressBar, ProgressState, ProgressStyle};
@@ -46,6 +47,8 @@ pub struct LegacyHandler {
     request: Request,
     client: Client,
     response_printer: Option<ResponsePrinter>,
+    /// `uart get` is the node's own bytes. `--json` keeps those bytes too.
+    passthrough: bool,
     json: bool,
     skip_request: bool,
     version: ApiVersion,
@@ -57,6 +60,7 @@ impl LegacyHandler {
         version: ApiVersion,
         host: &str,
         args: &Cli,
+        user_agent: &str,
     ) -> anyhow::Result<(Client, Option<Arc<tls_verify::Report>>)> {
         // reqwest 0.13 no longer selects a rustls crypto provider. Ring is
         // the provider the 0.12 rustls backend used, and it cross-compiles
@@ -67,10 +71,13 @@ impl LegacyHandler {
             if args.pin.is_some() {
                 eprintln!("Warning: --pin (or TPI_PIN) has no effect over http, and nothing is remembered");
             }
-            return Ok((Client::new(), None));
+            // The default header covers login and the v1 upload, which post
+            // with the client directly and never see `Request::new`.
+            return Ok((Client::builder().user_agent(user_agent).build()?, None));
         }
 
         let builder = ClientBuilder::new()
+            .user_agent(user_agent)
             .gzip(true)
             .http1_only()
             .https_only(true);
@@ -100,7 +107,7 @@ impl LegacyHandler {
     pub fn new(host: String, args: &Cli) -> anyhow::Result<Self> {
         let json = args.json;
         let version = args.api_version.expect("Missing API version");
-        let creds = (args.user.clone(), args.password.clone());
+        let creds = (args.user.clone(), crate::cli::resolve_password(args)?);
         let user_agent = PlatformInfo::new()
             .map(|nfo| {
                 format!(
@@ -111,13 +118,22 @@ impl LegacyHandler {
                 )
             })
             .unwrap_or("TPI".to_string());
-        let request = Request::new(host.clone(), version, creds, &user_agent)?;
-        let (client, tls_report) = Self::create_client(version, &host, args)?;
+        let mut request = Request::new(host.clone(), version, creds, &user_agent)?;
+        if args.allow_cleartext_auth {
+            request.allow_cleartext_auth();
+        }
+        // `--insecure`, and the localhost build's loopback exception. Either
+        // way the peer is not authenticated, so a cached token stays put.
+        if tls_verify::skip_verification(&host, args.insecure, cfg!(feature = "localhost")) {
+            request.skip_token_cache();
+        }
+        let (client, tls_report) = Self::create_client(version, &host, args, &user_agent)?;
 
         Ok(Self {
             request,
             client,
             response_printer: None,
+            passthrough: false,
             json,
             skip_request: false,
             version,
@@ -250,6 +266,17 @@ impl LegacyHandler {
             return Ok(0);
         }
 
+        // The same reading as `fork::unwrap`. A non-success status used to
+        // be printed and then exited 0, so a script believed the node changed.
+        // Read the query before `send` takes the request.
+        let what = self
+            .request
+            .url()
+            .query_pairs()
+            .find(|(key, _)| key == "type")
+            .map(|(_, value)| value.into_owned())
+            .unwrap_or_else(|| "request".to_string());
+
         let response = self.request.send(self.client).await?;
         let status = response.status();
         let bytes = response.bytes().await?;
@@ -263,33 +290,30 @@ impl LegacyHandler {
             ),
         };
 
+        if let Some(error) = crate::fork::refusal(status, &body, &what) {
+            return Err(error);
+        }
+
         if self.json {
+            // `uart get --json` is still the byte stream, escaped only as JSON
+            // requires. Every other command's text is stripped first.
+            let body = if self.passthrough {
+                body
+            } else {
+                crate::sanitize::json(body)
+            };
             println!("{body}");
             return Ok(0);
         }
 
-        body.get("response")
-            .ok_or_else(|| anyhow::anyhow!("expected 'response' key in JSON payload"))
-            .map(|response| {
-                let extracted = response
-                    .as_array()
-                    .unwrap_or_else(|| panic!("API error: `response` is not an array"))
-                    .first()
-                    .unwrap_or_else(|| panic!("API error: `response` is empty"));
-                let default_print = || {
-                    // In this case there is no printer set, fallback on
-                    // printing the http response body as text.
-                    println!("{}", extracted);
-                };
-
-                self.response_printer.map_or_else(default_print, |f| {
-                    if let Err(e) = f(extracted) {
-                        default_print();
-                        println!("{}", e);
-                    }
-                });
-            })
-            .map(|_| 0)
+        let extracted = crate::fork::response_entry(&body)?;
+        if let Some(printer) = self.response_printer {
+            printer(extracted)?;
+        } else {
+            // No printer was set. Print the entry as text.
+            println!("{}", strip_controls(&extracted.to_string()));
+        }
+        Ok(0)
     }
 
     fn handle_info(&mut self) {
@@ -310,6 +334,7 @@ impl LegacyHandler {
                 .append_pair("type", "uart")
                 .append_pair("node", &(args.node - 1).to_string());
             self.response_printer = Some(uart_printer);
+            self.passthrough = true;
         } else {
             ensure!(
                 args.cmd.is_some(),
@@ -481,13 +506,13 @@ impl LegacyHandler {
         if !status.is_success() {
             if let Ok(json) = &json_res {
                 if let Some(err) = json.get("response") {
-                    println!("Error: {}", err);
+                    println!("Error: {}", strip_controls(&err.to_string()));
                 }
             }
             bail!("Failed to begin flashing: {}", status);
         }
 
-        let handle_id = get_json_num(&json_res?, "handle");
+        let handle_id = get_json_num(&json_res?, "handle")?;
 
         println!("Flashing from image file {}...", args.image_path.display());
 
@@ -600,12 +625,17 @@ impl LegacyHandler {
             .mime_str("application/octet-stream")?
             .file_name(file_name);
         let form = reqwest::multipart::Form::new().part("file", part);
-        self.client
+        let response = self
+            .client
             .post(self.request.url().clone())
             .multipart(form)
             .send()
             .await?;
-        Ok(())
+        // The response used to be dropped, so a refused upload exited 0.
+        require_upload_success(
+            response.status(),
+            &response.text().await.unwrap_or_default(),
+        )
     }
 
     async fn handle_file_upload_v1_1(&self, file: File, file_size: u64) -> anyhow::Result<()> {
@@ -845,7 +875,9 @@ fn print_power_status_nodes(map: &serde_json::Value) -> anyhow::Result<()> {
         .get("result")
         .context("API error")?
         .as_array()
-        .context("API error")?[0]
+        .context("API error")?
+        .first()
+        .context("API error: `result` is empty")?
         .as_object()
         .context("response parse error")?;
 
@@ -860,15 +892,15 @@ fn print_power_status_nodes(map: &serde_json::Value) -> anyhow::Result<()> {
             "0" => "off",
             other => other,
         };
-        println!("{}: {}", key, status);
+        println!("{}: {}", strip_controls(key), strip_controls(status));
     }
 
     Ok(())
 }
 
 fn result_printer(result: &serde_json::Value) -> anyhow::Result<()> {
-    let res = get_json_str(result, "result");
-    println!("{}", res);
+    let res = get_json_str(result, "result")?;
+    println!("{}", strip_controls(res));
     Ok(())
 }
 
@@ -877,28 +909,33 @@ fn info_printer(map: &serde_json::Value) -> anyhow::Result<()> {
         .get("result")
         .context("API error")?
         .as_array()
-        .context("API error")?[0]
+        .context("API error")?
+        .first()
+        .context("API error: `result` is empty")?
         .as_object()
         .context("response parse error")?;
 
     println!("|{:-^15}|{:-^28}|", "key", "value");
     for (key, value) in results {
-        println!(" {:<15}: {}", key, value.as_str().expect("API error"));
+        let text = value.as_str().context("API error")?;
+        println!(" {:<15}: {}", strip_controls(key), strip_controls(text));
     }
     println!("|{:-^15}|{:-^28}|", "", "");
     Ok(())
 }
 
 fn print_usb_status(map: &serde_json::Value) -> anyhow::Result<()> {
-    let results = &map
+    let results = map
         .get("result")
         .context("API error")?
         .as_array()
-        .context("API error")?[0];
+        .context("API error")?
+        .first()
+        .context("API error: `result` is empty")?;
 
-    let node = get_json_str(results, "node").to_lowercase();
-    let mode = get_json_str(results, "mode").to_lowercase();
-    let route = get_json_str(results, "route").to_lowercase();
+    let node = strip_controls(&get_json_str(results, "node")?.to_lowercase()).into_owned();
+    let mode = strip_controls(&get_json_str(results, "mode")?.to_lowercase()).into_owned();
+    let route = strip_controls(&get_json_str(results, "route")?.to_lowercase()).into_owned();
 
     println!("{:^12}-->{:^12}", "USB Host", "USB Device");
 
@@ -914,7 +951,9 @@ fn print_usb_status(map: &serde_json::Value) -> anyhow::Result<()> {
 }
 
 fn uart_printer(map: &serde_json::Value) -> anyhow::Result<()> {
-    let data = get_json_str(map, "uart");
+    // Not `strip_controls`. This is the node's byte stream, and a control
+    // byte here is data, not a label the BMC invented.
+    let data = get_json_str(map, "uart")?;
 
     print!("{data}");
 
@@ -923,7 +962,7 @@ fn uart_printer(map: &serde_json::Value) -> anyhow::Result<()> {
 
 fn cooling_printer(map: &serde_json::Value) -> anyhow::Result<()> {
     if map.get("result").and_then(|r| r.as_str()).is_some() {
-        println!("{}", get_json_str(map, "result"));
+        println!("{}", strip_controls(get_json_str(map, "result")?));
         return Ok(());
     }
 
@@ -941,9 +980,9 @@ fn cooling_printer(map: &serde_json::Value) -> anyhow::Result<()> {
             "Device", "Speed", "Max Speed", "Governor"
         );
         for device in results {
-            let name = get_json_str(device, "device");
-            let speed = get_json_num(device, "speed");
-            let max_speed = get_json_num(device, "max_speed");
+            let name = get_json_str(device, "device")?;
+            let speed = get_json_num(device, "speed")?;
+            let max_speed = get_json_num(device, "max_speed")?;
             // A daemon older than 2.21 sends no `overridden`, and the honest
             // word for that is not "running" -- it is that this daemon does
             // not say. Printing "running" there would be inventing the one
@@ -955,7 +994,10 @@ fn cooling_printer(map: &serde_json::Value) -> anyhow::Result<()> {
             };
             println!(
                 "|{:<15}|{:>7}|{:>11}|{:>10}|",
-                name, speed, max_speed, governor
+                strip_controls(name),
+                speed,
+                max_speed,
+                governor
             );
         }
     }
@@ -985,11 +1027,20 @@ fn build_spinner() -> ProgressBar {
     pb
 }
 
-fn get_json_str<'m>(map: &'m serde_json::Value, key: &str) -> &'m str {
+/// A v1 upload that the board refused is a failed command, not a success
+/// that happens to have printed nothing.
+fn require_upload_success(status: reqwest::StatusCode, body: &str) -> anyhow::Result<()> {
+    if status.is_success() {
+        return Ok(());
+    }
+    bail!("could not upload the file: {status}: {body}")
+}
+
+fn get_json_str<'m>(map: &'m serde_json::Value, key: &str) -> anyhow::Result<&'m str> {
     map.get(key)
-        .unwrap_or_else(|| panic!("API error: expected `{}` key", key))
+        .with_context(|| format!("API error: expected `{key}` key"))?
         .as_str()
-        .unwrap_or_else(|| panic!("API error: `{}` is not a string", key))
+        .with_context(|| format!("API error: `{key}` is not a string"))
 }
 
 #[derive(Debug)]
@@ -1010,15 +1061,15 @@ fn read_flash_status(
 ) -> anyhow::Result<FlashProgress> {
     if !status.is_success() {
         if let Some(err) = json.get("response") {
-            println!("Error: {err}");
+            println!("Error: {}", strip_controls(&err.to_string()));
         }
         bail!("Failed to get flashing progress: {status}");
     }
 
     if let Some(map) = json.get("Transferring") {
         return Ok(FlashProgress::Transferring {
-            id: get_json_num(map, "id"),
-            file_size: get_json_num(map, "size"),
+            id: get_json_num(map, "id")?,
+            file_size: get_json_num(map, "size")?,
             bytes_written: map.get("bytes_written").and_then(|v| v.as_u64()),
         });
     }
@@ -1034,17 +1085,61 @@ fn read_flash_status(
     bail!("Unexpected response: {json:#?}");
 }
 
-fn get_json_num(map: &serde_json::Value, key: &str) -> u64 {
+fn get_json_num(map: &serde_json::Value, key: &str) -> anyhow::Result<u64> {
     map.get(key)
-        .unwrap_or_else(|| panic!("API error: expected `{}` key", key))
+        .with_context(|| format!("API error: expected `{key}` key"))?
         .as_u64()
-        .unwrap_or_else(|| panic!("API error: `{}` is not a number", key))
+        .with_context(|| format!("API error: `{key}` is not a number"))
 }
 
 #[cfg(test)]
 mod flash_status_tests {
-    use super::{read_flash_status, FlashProgress};
+    use super::{read_flash_status, require_upload_success, FlashProgress, LegacyHandler};
+    use crate::cli::{ApiVersion, Cli};
+    use clap::Parser;
     use reqwest::StatusCode;
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn a_refused_v1_upload_is_an_error() {
+        assert!(require_upload_success(StatusCode::OK, "").is_ok());
+        let err = require_upload_success(StatusCode::FORBIDDEN, "no").unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("403"), "{text}");
+        assert!(text.contains("no"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn the_client_sends_the_user_agent_it_was_given() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(String::new()));
+        let recorded = seen.clone();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            *recorded.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = stream.write_all(
+                b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            );
+        });
+
+        let args = Cli::try_parse_from(["tpi", "-a", "v1", "info"]).unwrap();
+        let (client, _) =
+            LegacyHandler::create_client(ApiVersion::V1, "127.0.0.1", &args, "TPI (test)").unwrap();
+        client
+            .get(format!("http://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .unwrap();
+        let text = seen.lock().unwrap().clone();
+        assert!(
+            text.to_ascii_lowercase().contains("user-agent: tpi (test)"),
+            "{text}"
+        );
+    }
 
     #[test]
     fn a_reported_flash_error_is_a_failure() {
@@ -1067,5 +1162,37 @@ mod flash_status_tests {
             read_flash_status(StatusCode::OK, &json).unwrap(),
             FlashProgress::Done
         ));
+    }
+}
+
+#[cfg(test)]
+mod printer_tests {
+    use super::{info_printer, print_power_status_nodes, uart_printer};
+
+    #[test]
+    fn an_empty_power_array_is_an_error() {
+        let err = print_power_status_nodes(&serde_json::json!({"result": []})).unwrap_err();
+        assert!(err.to_string().contains("empty"), "{err}");
+    }
+
+    #[test]
+    fn info_rejects_a_value_that_is_not_a_string() {
+        let err = info_printer(&serde_json::json!({"result": [{"node": 1}]})).unwrap_err();
+        assert!(err.to_string().contains("API error"), "{err}");
+    }
+
+    /// bmcd 2.52.0 answers `uart get` with a 500 body and no `uart` key when
+    /// the node's port failed to open. That used to panic.
+    #[test]
+    fn a_missing_uart_key_is_an_error() {
+        let err = uart_printer(&serde_json::json!({"result": "serial port failed"})).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("uart"), "{text}");
+    }
+
+    #[test]
+    fn a_uart_value_of_the_wrong_type_is_an_error() {
+        let err = uart_printer(&serde_json::json!({"uart": 1})).unwrap_err();
+        assert!(err.to_string().contains("not a string"), "{err}");
     }
 }

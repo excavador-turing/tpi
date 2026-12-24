@@ -1229,6 +1229,48 @@ fn print_address_pending(value: &serde_json::Value) {
     println!("{CONFIRM_ADDRESS_FROM_HERE}");
 }
 
+/// The export can name the board, its time sources and its node settings.
+/// `std::fs::write` would create that file as 0644 under a normal umask.
+/// `write_private` creates it as 0600 and replaces an existing file by
+/// rename, so the result is 0600 even when the old one was not.
+///
+/// Only a regular file is replaced that way. `--file /dev/stdout`, a pipe or
+/// a link is written through instead: a rename would put a plain file where
+/// that name was, and on the board tpi runs as root and could do it in `/dev`.
+fn write_export_file(path: &std::path::Path, document: &str) -> Result<()> {
+    let bytes = format!("{document}\n");
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| !meta.is_file()) {
+        return write_through(path, bytes.as_bytes())
+            .with_context(|| format!("writing {}", path.display()));
+    }
+    // `write_private` already reports `writing {path}`; a second context
+    // would name the path twice.
+    crate::cache::write_private(path, bytes.as_bytes())
+}
+
+/// Write to what `path` leads to. A regular file at the end of a link still
+/// ends up mode 0600, and is only emptied once it is.
+fn write_through(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    if file.metadata()?.is_file() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.set_len(0)?;
+    }
+    file.write_all(bytes)
+}
+
 /// `tpi config export | import`
 pub async fn config_cmd(
     request: &Request,
@@ -1245,8 +1287,7 @@ pub async fn config_cmd(
 
             match file {
                 Some(path) => {
-                    std::fs::write(path, format!("{document}\n"))
-                        .with_context(|| format!("cannot write {}", path.display()))?;
+                    write_export_file(path, &document)?;
                     if !json {
                         println!("written to {}", path.display());
                     }
@@ -2908,5 +2949,78 @@ mod unstage_tests {
             unstage_summary(&before, &after),
             "unstaged v2.57.0; the next boot starts the running firmware"
         );
+    }
+}
+
+#[cfg(unix)]
+#[cfg(test)]
+mod export_file {
+    use super::write_export_file;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn scratch() -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("tpi-export-{}-{n}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_new_export_is_mode_0600() {
+        let dir = scratch();
+        let path = dir.join("board.json");
+        write_export_file(&path, "{\"hostname\":\"pi\"}").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{\"hostname\":\"pi\"}\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Replacing a world-readable file must not keep that mode. The helper
+    /// renames a 0600 temporary over the destination.
+    #[test]
+    fn replacing_a_world_readable_file_leaves_mode_0600() {
+        let dir = scratch();
+        let path = dir.join("board.json");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_export_file(&path, "{}").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "mode was {mode:o}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `/dev/stdout` is a link. Renaming over it would replace the link.
+    #[test]
+    fn a_link_is_written_through_and_stays_a_link() {
+        let dir = scratch();
+        let target = dir.join("target.json");
+        std::fs::write(&target, "an older and longer document").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let link = dir.join("board.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_export_file(&link, "{}").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{}\n");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "mode was {mode:o}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_device_is_written_to_and_not_replaced() {
+        use std::os::unix::fs::FileTypeExt;
+        let null = std::path::Path::new("/dev/null");
+        write_export_file(null, "{}").unwrap();
+        assert!(std::fs::symlink_metadata(null)
+            .unwrap()
+            .file_type()
+            .is_char_device());
     }
 }

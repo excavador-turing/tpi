@@ -52,9 +52,29 @@ Things to know:
   is checked against the usual CA roots.
 - **`--insecure`** (or `TPI_INSECURE=1`) skips the check as before. It is
   there for a lab, and not meant to stay in scripts: with it, the password
-  goes to whoever answers.
-- Over plain `http` (an old board) there is no certificate, so `--pin` does
-  nothing and nothing is remembered.
+  goes to whoever answers. tpi warns on stderr every time it is set, and it
+  does not reuse or store a login token while verification is off.
+- Over plain `http` (an old board, `-a v1`) there is no certificate, so
+  `--pin` does nothing and nothing is remembered. Logging in sends the
+  password in clear. tpi refuses to prompt or post it unless
+  `--allow-cleartext-auth` is set, and then it warns on stderr first.
+
+## Passing a password
+
+`--password` and `TPI_PASSWORD=… tpi …` still work, and tpi warns on stderr
+when either is used: the flag is visible to `ps`, and an inline assignment is
+kept in the shell history. A script should use one of these instead:
+
+```shell
+tpi --user root --password-file ~/.config/tpi-password info
+printf '%s\n' "$PASSWORD" | tpi --user root --password-stdin info
+```
+
+The file must be private to its owner (`chmod 600`). A file that the group or
+anyone else can read or write is refused. `--password`, `--password-file` and
+`--password-stdin` cannot be combined. An exported `TPI_PASSWORD` is ignored
+when one of the other two is given. Without `--user`, tpi asks for the user
+name.
 
 ## Installation
 

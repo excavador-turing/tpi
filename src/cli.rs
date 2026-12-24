@@ -12,8 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use clap::{builder::NonEmptyStringValueParser, Args, Parser, Subcommand, ValueEnum};
-use std::path::PathBuf;
+use anyhow::{bail, Context, Result};
+use clap::{
+    builder::{NonEmptyStringValueParser, Resettable},
+    error::ErrorKind,
+    Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum,
+};
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 /// The board answers to this over mDNS, which is what upstream's
 /// documentation tells people to use. It is `pub(crate)` because `main` needs
@@ -49,15 +55,38 @@ pub struct Cli {
     #[arg(long, global = true, env = "TPI_USERNAME")]
     pub user: Option<String>,
 
-    /// Same as `--username`
+    /// Password. `ps` shows it, and the shell history keeps it. A script should
+    /// use `--password-file` or `--password-stdin` instead. Using this flag, or
+    /// an inline `TPI_PASSWORD`, prints a warning on stderr.
     #[arg(
         long,
         name = "PASS",
         global = true,
         env = "TPI_PASSWORD",
-        hide_env_values = true
+        hide_env_values = true,
+        conflicts_with_all = ["password_file", "password_stdin"]
     )]
     pub password: Option<String>,
+
+    /// Read the password from this file. The file must not be readable or
+    /// writable by the group or by anyone else. This is how a script should
+    /// pass a password. It is used instead of an exported `TPI_PASSWORD`.
+    #[arg(
+        long,
+        global = true,
+        value_name = "PATH",
+        conflicts_with_all = ["PASS", "password_stdin"]
+    )]
+    pub password_file: Option<PathBuf>,
+
+    /// Read the password from stdin. One trailing newline is not part of the
+    /// password. This is the other way for a script to pass a password.
+    #[arg(
+        long,
+        global = true,
+        conflicts_with_all = ["PASS", "password_file"]
+    )]
+    pub password_stdin: bool,
 
     /// Print results formatted as JSON
     #[arg(long, global = true, env = "TPI_OUTPUT_JSON")]
@@ -66,7 +95,7 @@ pub struct Cli {
     /// Do not check the server certificate. Without this, verification is on,
     /// and a self-signed board is accepted once its fingerprint is given with
     /// `--pin`.
-    #[arg(long, global = true, env = "TPI_INSECURE")]
+    #[arg(long, global = true, env = "TPI_INSECURE", value_parser = clap::builder::BoolishValueParser::new())]
     pub insecure: bool,
 
     /// SHA-256 fingerprint of the board's certificate. Compare it first with
@@ -82,6 +111,12 @@ pub struct Cli {
     /// older BMC firmware.
     #[arg(default_value = "v1-1", short, global = true)]
     pub api_version: Option<ApiVersion>,
+
+    /// Send the username and password over plain HTTP. `-a v1` refuses to log
+    /// in without this, because that API has no TLS. When it is set, tpi warns
+    /// on stderr before it prompts or posts. v1.1 over HTTPS does not need it.
+    #[arg(long, global = true, env = "TPI_ALLOW_CLEARTEXT_AUTH", value_parser = clap::builder::BoolishValueParser::new())]
+    pub allow_cleartext_auth: bool,
 
     #[arg(short, name = "gen completion", exclusive = true)]
     pub gencompletion: Option<clap_complete::shells::Shell>,
@@ -822,4 +857,188 @@ pub struct SdcardArgs {
     /// Always relative and always confined to the card: the daemon refuses
     /// anything that resolves outside it, symlinks included.
     pub path: Option<String>,
+}
+
+/// The command line, with an exported `TPI_PASSWORD` giving way to
+/// `--password-file` and `--password-stdin`.
+///
+/// clap counts a value from the environment as if the flag had been typed, so
+/// a user who only exported the variable was told that `--password-file` and
+/// `--password` cannot be combined. What is typed wins over the environment.
+/// Two password flags on the command line are still an error.
+pub fn parse_from<I, T>(args: I) -> Result<Cli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+    let error = match Cli::try_parse_from(&args) {
+        Err(error) if error.kind() == ErrorKind::ArgumentConflict => error,
+        parsed => return parsed,
+    };
+    let without_variable = Cli::command().mut_arg("PASS", |arg| arg.env(Resettable::Reset));
+    match without_variable.try_get_matches_from(&args) {
+        Ok(matches) => Cli::from_arg_matches(&matches),
+        Err(_) => Err(error),
+    }
+}
+
+/// The password the rest of the program should use.
+///
+/// `--password` and `TPI_PASSWORD` still work. They warn, because one is in
+/// the process list and an inline assignment of the other is in the shell
+/// history. `--password-file` and `--password-stdin` do not warn.
+pub fn resolve_password(args: &Cli) -> Result<Option<String>> {
+    if args.password_stdin {
+        let mut text = String::new();
+        std::io::stdin()
+            .read_to_string(&mut text)
+            .context("reading the password from stdin")?;
+        return Ok(Some(one_trailing_newline(text)));
+    }
+    if let Some(path) = &args.password_file {
+        return Ok(Some(read_password_file(path)?));
+    }
+    if args.password.is_some() {
+        eprintln!(
+            "warning: --password and TPI_PASSWORD leave the password in the process list or the \
+             shell history; use --password-file or --password-stdin"
+        );
+    }
+    Ok(args.password.clone())
+}
+
+/// A file written by `printf '%s\n'` carries a newline that is not part of
+/// the password. Only that one trailing line ending is removed.
+fn one_trailing_newline(mut text: String) -> String {
+    if text.ends_with('\n') {
+        text.pop();
+        if text.ends_with('\r') {
+            text.pop();
+        }
+    }
+    text
+}
+
+fn read_password_file(path: &Path) -> Result<String> {
+    let mut file =
+        std::fs::File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("cannot read the mode of {}", path.display()))?;
+    if !meta.is_file() {
+        bail!("{} is not a regular file", path.display());
+    }
+    // Group- or world-readable is the leak this flag exists to avoid, and
+    // whoever can write the file chooses the password that is sent.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        if mode & 0o066 != 0 {
+            bail!(
+                "{} is readable or writable by the group or by other users (mode {:o}); a \
+                 password file must be private to its owner: chmod 600",
+                path.display(),
+                mode & 0o777
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // The mode check is Unix because the board is Linux.
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .with_context(|| format!("reading {}", path.display()))?;
+    Ok(one_trailing_newline(text))
+}
+
+#[cfg(test)]
+mod password_source {
+    use super::{read_password_file, Cli};
+    use clap::{CommandFactory, Parser};
+
+    fn scratch() -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("tpi-password-{}-{n}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_help_names_the_script_alternatives() {
+        let help = Cli::command().render_long_help().to_string();
+        assert!(help.contains("--password-file"), "{help}");
+        assert!(help.contains("--password-stdin"), "{help}");
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains("One trailing newline is not part of the password"),
+            "{help}"
+        );
+    }
+
+    #[test]
+    fn only_one_password_source_is_accepted() {
+        let both = Cli::try_parse_from(["tpi", "--password", "secret", "--password-stdin", "info"]);
+        assert!(both.is_err(), "flag and stdin together must be refused");
+        let file = Cli::try_parse_from([
+            "tpi",
+            "--password",
+            "secret",
+            "--password-file",
+            "secret.txt",
+            "info",
+        ]);
+        assert!(file.is_err(), "flag and file together must be refused");
+        let file_and_stdin = Cli::try_parse_from([
+            "tpi",
+            "--password-file",
+            "secret.txt",
+            "--password-stdin",
+            "info",
+        ]);
+        assert!(
+            file_and_stdin.is_err(),
+            "file and stdin together must be refused"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_password_file_must_not_be_group_or_world_readable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch();
+        let path = dir.join("secret");
+        std::fs::write(&path, "s3cret\n").unwrap();
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let world = read_password_file(&path).unwrap_err().to_string();
+        assert!(world.contains("readable"), "{world}");
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(read_password_file(&path).is_err());
+
+        for mode in [0o620, 0o602] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let writable = read_password_file(&path).unwrap_err().to_string();
+            assert!(writable.contains("writable"), "{writable}");
+        }
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_password_file(&path).unwrap(), "s3cret");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_trailing_newline_is_not_part_of_the_password() {
+        assert_eq!(super::one_trailing_newline("s3cret\n".into()), "s3cret");
+        assert_eq!(super::one_trailing_newline("s3cret\r\n".into()), "s3cret");
+        assert_eq!(
+            super::one_trailing_newline("s3cret\nmore".into()),
+            "s3cret\nmore"
+        );
+    }
 }

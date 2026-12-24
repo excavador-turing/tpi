@@ -19,17 +19,18 @@ mod fork_cmd;
 mod legacy_handler;
 mod prompt;
 mod request;
+mod sanitize;
 mod tls_verify;
 
 use crate::legacy_handler::LegacyHandler;
-use clap::{CommandFactory, Parser};
+use clap::CommandFactory;
 use clap_complete::generate;
 use cli::Cli;
 use std::{io, process::ExitCode};
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = cli::parse_from(std::env::args_os()).unwrap_or_else(|error| error.exit());
     if let Some(shell) = cli.gencompletion {
         generate(
             shell,
@@ -40,6 +41,10 @@ async fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    if cli.insecure {
+        eprintln!("{}", crate::request::INSECURE_WARNING);
+    }
+
     match execute_cli_command(&cli).await {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
@@ -47,7 +52,9 @@ async fn main() -> ExitCode {
             // `tpi --json ... | jq` and shows up as a parse failure instead.
             // The whole chain: reqwest's own text is "error sending request
             // for url (...)", and the cause is in its sources.
-            eprintln!("{e:#}");
+            // Server text inside the error (a non-JSON body, `response.text()`,
+            // a 403) is stripped here, once, so it cannot rewrite the terminal.
+            eprintln!("{}", crate::sanitize::strip_controls(&format!("{e:#}")));
             ExitCode::FAILURE
         }
     }
