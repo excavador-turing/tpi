@@ -15,12 +15,44 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [v3.0.0] — 2026-12-24
+
+Safer logins, and failures that exit non-zero. This release is
+[@danste22](https://github.com/danste22)'s (Daniel Steinhauf) work, carried in
+with every commit kept under Daniel's authorship, and small review fixes on
+top. Thank you, Daniel.
+
+It is 3.0.0 because, like 2.0.0, it can break a script.
+
+### Before you upgrade
+
+On the board itself `tpi` still needs no login and prints no new warning; only
+the exit code and the export file below apply there. Check your scripts for
+these:
+
+- **`-a v1` with a login** now stops with an error, because it sends the
+  password over plain HTTP. Drop `-a v1` if the board has HTTPS. Otherwise add
+  `--allow-cleartext-auth`, or set `TPI_ALLOW_CLEARTEXT_AUTH=1`.
+- **A refused command exits 1.** `power`, `usb`, `uart`, `cooling`, `eth`,
+  `advanced`, `info` and `reboot`, and an upload over `-a v1`, used to exit 0
+  when the board refused. The reason is now on stderr, and with `--json`
+  nothing is printed on stdout. Handle the exit code, above all under `set -e`.
+- **`--insecure` (or `TPI_INSECURE`) no longer uses the saved login.** A
+  script that relied on it is asked for a password. Pin the certificate once
+  with `--pin` and drop `--insecure`, or give `--user` and `--password-file`.
+- **New warnings on stderr** for `--insecure`, and for `--password` and
+  `TPI_PASSWORD`. They matter if a script mixes stderr into the output or
+  treats it as a failure. `--password-file` and `--password-stdin` do not warn.
+- **`config export --file` writes a file only its owner can read.** If another
+  user reads it, a backup job for example, run `chmod` after the export.
+
 ### Added
 
 - **`--password-file` and `--password-stdin`.** A script can pass the password
   without putting it in the process list or the shell history. The file is
   refused when the group or anyone else can read it. `--password` and an
   inline `TPI_PASSWORD` still work, and each prints a warning on stderr.
+  ([#39](https://github.com/excavador-turing/tpi/pull/39))
 
 ### Changed
 
@@ -28,36 +60,40 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the board, its time sources and its node settings. It was created with
   `std::fs::write`, which is world-readable under a normal umask. It now goes
   through the same private-file helper as the token cache, including when it
-  replaces a file that already exists.
-- **`-a v1` does not send a password unless `--allow-cleartext-auth` is set.**
+  replaces a file that already exists. A link, a pipe or `/dev/stdout` is
+  written through, not replaced. ([#41](https://github.com/excavador-turing/tpi/pull/41))
+- **Breaking: `-a v1` does not send a password unless `--allow-cleartext-auth` is set.**
   The v1 API is plain HTTP, so a login posts the username and password where
   anyone on the path can read them. Without the flag, tpi exits before it
   prompts or posts, and the error names the flag. With the flag, tpi warns on
-  stderr first. v1.1 over HTTPS is unchanged.
-- **`--insecure` warns, and does not touch the token cache.** The flag and
+  stderr first. v1.1 over HTTPS is unchanged. ([#38](https://github.com/excavador-turing/tpi/pull/38))
+- **Breaking: `--insecure` warns, and does not touch the token cache.** The flag and
   `TPI_INSECURE` turn verification off for every host. tpi now says so on
   stderr, once per run, and it neither reads nor writes the saved login token
   while verification is off. A failure to write the cache, on a verified run,
-  is reported on stderr so `--json` stays valid.
+  is reported on stderr so `--json` stays valid. ([#40](https://github.com/excavador-turing/tpi/pull/40))
 
 ### Fixed
 
-- **A refused legacy command exits non-zero.** `tpi power` and the other
+- **Breaking: a refused legacy command exits non-zero.** `tpi power` and the other
   legacy commands used to print bmcd's refusal and exit 0, because only a
   JSON `response` key was checked. The HTTP status is now an error, read the
   same way as the newer commands. A problem+json `detail` is that message
   when the body has no `response` key, which is what a factory-password board
   sends. A malformed envelope is an error rather than a success.
+  ([#43](https://github.com/excavador-turing/tpi/pull/43))
 - **Unexpected legacy payloads are errors instead of panics.** A missing key,
   a value of the wrong type, or an empty array used to abort with a backtrace.
-  `tpi uart get` does that when a node's serial port failed to open.
+  `tpi uart get` does that when a node's serial port failed to open. ([#43](https://github.com/excavador-turing/tpi/pull/43))
 - **Login, upload and other posts send the tpi User-Agent.** `Request::new`
   set it, and `to_post` built a fresh request without copying it. The v1
   upload and the login post went out with the client directly and sent none.
   One constructor now copies the header, and the client carries it as its
-  default.
-- **A refused v1 upload exits non-zero.** The response status was discarded
-  and the command returned success.
+  default. ([#44](https://github.com/excavador-turing/tpi/pull/44))
+- **Breaking: a refused v1 upload exits non-zero.** The response status was discarded
+  and the command returned success. ([#44](https://github.com/excavador-turing/tpi/pull/44))
+- **`TPI_INSECURE=1` works.** The README has always said so, but only `true`
+  and `false` were accepted, and any other value stopped every command.
 
 ### Security
 
@@ -65,7 +101,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   printed.** A BMC can put an escape sequence in a file name, a reason, a
   power value or an error body. tpi now drops C0 controls other than tab, LF
   and CR, and drops DEL and C1, on the way to the terminal. The UART byte
-  stream is unchanged.
+  stream is unchanged. ([#42](https://github.com/excavador-turing/tpi/pull/42))
 - **`serde_json` 1.0.157, from 1.0.154.** Three advisories against the
   older version: deserializing a `RawValue` from a `Map` skipped JSON
   validation
@@ -75,7 +111,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   and a `bool` map key could produce an error message that is not UTF-8
   ([RUSTSEC-2026-0659](https://rustsec.org/advisories/RUSTSEC-2026-0659)).
   tpi parses the JSON bodies of BMC responses with it. Only `Cargo.lock`
-  changes.
+  changes. ([#46](https://github.com/excavador-turing/tpi/pull/46))
 
 ## [v2.1.0] — 2026-11-25
 
