@@ -15,6 +15,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **`config export --file` writes the file as mode 0600.** The export names
+  the board, its time sources and its node settings. It was created with
+  `std::fs::write`, which is world-readable under a normal umask. It now goes
+  through the same private-file helper as the token cache, including when it
+  replaces a file that already exists.
+
 ### Security
 
 - **`serde_json` 1.0.157, from 1.0.154.** Three advisories against the

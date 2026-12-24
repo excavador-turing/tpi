@@ -625,6 +625,9 @@ mod tests {
     /// An older bmcd: `opt=set` on POST is 405, on GET it runs. Every
     /// request line is recorded; each response closes its connection.
     fn old_board() -> (String, Arc<Mutex<Vec<String>>>) {
+        // `Client::new` needs a rustls provider. The command installs one;
+        // these tests build the client themselves.
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let host = listener.local_addr().unwrap().to_string();
         let seen = Arc::new(Mutex::new(Vec::new()));
