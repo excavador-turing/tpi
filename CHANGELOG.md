@@ -15,6 +15,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [v3.1.0] — 2026-12-24
+
 ### Changed
 
 - **A legacy call, the y/N prompt, a cache path and `--json` each exist once.**
