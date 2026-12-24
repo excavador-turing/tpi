@@ -83,6 +83,12 @@ pub struct Cli {
     #[arg(default_value = "v1-1", short, global = true)]
     pub api_version: Option<ApiVersion>,
 
+    /// Send the username and password over plain HTTP. `-a v1` refuses to log
+    /// in without this, because that API has no TLS. When it is set, tpi warns
+    /// on stderr before it prompts or posts. v1.1 over HTTPS does not need it.
+    #[arg(long, global = true, env = "TPI_ALLOW_CLEARTEXT_AUTH")]
+    pub allow_cleartext_auth: bool,
+
     #[arg(short, name = "gen completion", exclusive = true)]
     pub gencompletion: Option<clap_complete::shells::Shell>,
 }

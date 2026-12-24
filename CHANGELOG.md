@@ -22,6 +22,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `std::fs::write`, which is world-readable under a normal umask. It now goes
   through the same private-file helper as the token cache, including when it
   replaces a file that already exists.
+- **`-a v1` does not send a password unless `--allow-cleartext-auth` is set.**
+  The v1 API is plain HTTP, so a login posts the username and password where
+  anyone on the path can read them. Without the flag, tpi exits before it
+  prompts or posts, and the error names the flag. With the flag, tpi warns on
+  stderr first. v1.1 over HTTPS is unchanged.
 
 ### Fixed
 

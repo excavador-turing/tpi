@@ -53,8 +53,10 @@ Things to know:
 - **`--insecure`** (or `TPI_INSECURE=1`) skips the check as before. It is
   there for a lab, and not meant to stay in scripts: with it, the password
   goes to whoever answers.
-- Over plain `http` (an old board) there is no certificate, so `--pin` does
-  nothing and nothing is remembered.
+- Over plain `http` (an old board, `-a v1`) there is no certificate, so
+  `--pin` does nothing and nothing is remembered. Logging in sends the
+  password in clear. tpi refuses to prompt or post it unless
+  `--allow-cleartext-auth` is set, and then it warns on stderr first.
 
 ## Installation
 
