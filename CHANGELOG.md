@@ -15,6 +15,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **`tpi ssh-key list`, `add` and `remove`** manage the SSH keys that may log
+  in as `root` on the BMC. `add` takes a public key from a file, or from stdin
+  with `-`. `remove` takes the fingerprint and asks first; `--yes` skips the
+  question. These commands need the next bmcd release.
+
 ## [v3.2.0] — 2026-12-25
 
 ### Added

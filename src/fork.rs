@@ -350,8 +350,14 @@ fn label_of<'a>(pairs: &[(&'a str, &'a str)]) -> &'a str {
 ///
 /// Both count. Narrowing this to the status would make the command fail with
 /// a page of markup quoted at the operator instead of one sentence.
-fn endpoint_is_absent(status: reqwest::StatusCode, parsed_ok: bool) -> bool {
-    status == reqwest::StatusCode::NOT_FOUND || !parsed_ok
+///
+/// A `404` in bmcd's own `response` envelope is neither: the endpoint is there
+/// and says that the thing asked for is not, as for an unknown SSH key.
+fn endpoint_is_absent(status: reqwest::StatusCode, body: Option<&serde_json::Value>) -> bool {
+    match body {
+        None => true,
+        Some(body) => status == reqwest::StatusCode::NOT_FOUND && body.get("response").is_none(),
+    }
 }
 
 /// One call against a path of the fork's own, rather than the legacy
@@ -373,10 +379,24 @@ pub async fn call_path(
     body: Option<&serde_json::Value>,
     what: &str,
 ) -> Result<serde_json::Value> {
-    let req = request.to_path(method, path, body)?;
-    unwrap(req, client, what, Some(path))
+    call_path_unsanitized(request, client, method, path, body, what)
         .await
         .map(crate::sanitize::json)
+}
+
+/// [`call_path`] with the board's strings as they came, for a caller that
+/// shows control characters escaped instead of dropping them. Nothing from it
+/// may reach the terminal as it is.
+pub async fn call_path_unsanitized(
+    request: &Request,
+    client: &Client,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<&serde_json::Value>,
+    what: &str,
+) -> Result<serde_json::Value> {
+    let req = request.to_path(method, path, body)?;
+    unwrap(req, client, what, Some(path)).await
 }
 
 /// The board is still on the password it shipped with.
@@ -464,7 +484,7 @@ async fn unwrap(
     // paths properly and answer 404; the parse, because today's does not.
     // Either way the honest reading is the same: this board has not got it.
     if let Some(path) = path {
-        if endpoint_is_absent(status, parsed.is_ok()) {
+        if endpoint_is_absent(status, parsed.as_ref().ok()) {
             bail!(
                 "{what}: this board's daemon has no {path}. That endpoint arrived in a \
                  later release -- `tpi firmware check` will say whether one is available."
@@ -772,20 +792,38 @@ mod tests {
     /// Read as a status alone, that is a success carrying markup.
     #[test]
     fn a_page_of_html_with_a_200_means_the_daemon_has_not_got_it() {
-        assert!(endpoint_is_absent(reqwest::StatusCode::OK, false));
+        assert!(endpoint_is_absent(reqwest::StatusCode::OK, None));
     }
 
     /// And the case a later daemon may produce instead.
     #[test]
     fn a_404_means_the_same_thing() {
-        assert!(endpoint_is_absent(reqwest::StatusCode::NOT_FOUND, true));
+        let body = json!({"title":"Not Found"});
+        assert!(endpoint_is_absent(
+            reqwest::StatusCode::NOT_FOUND,
+            Some(&body)
+        ));
+    }
+
+    /// The daemon's own 404, for a thing it does not have.
+    #[test]
+    fn a_404_in_the_daemons_envelope_is_a_refusal() {
+        let body = json!({"response":[{"result":"no key with that fingerprint"}]});
+        assert!(!endpoint_is_absent(
+            reqwest::StatusCode::NOT_FOUND,
+            Some(&body)
+        ));
     }
 
     /// A refusal is not an absence. The board understood the request and said
     /// no, in JSON, with a reason worth printing.
     #[test]
     fn a_json_refusal_is_not_an_absent_endpoint() {
-        assert!(!endpoint_is_absent(reqwest::StatusCode::BAD_REQUEST, true));
+        let body = json!({"response":[{"result":"no"}]});
+        assert!(!endpoint_is_absent(
+            reqwest::StatusCode::BAD_REQUEST,
+            Some(&body)
+        ));
     }
 
     #[test]
