@@ -27,8 +27,8 @@ use reqwest::{Client, Method};
 
 use crate::cli::{
     AddressApplyArgs, AddressCmd, ConfigCmd, HostnameArgs, InstallArgs, ListArgs, NtpCmd,
-    SecondUplinkArg, SourceAddArgs, SourceKindArg, SourcesCmd, SwitchApplyArgs, SwitchCmd,
-    SwitchPresetArg, TlsCmd,
+    SecondUplinkArg, SourceAddArgs, SourceKindArg, SourcesCmd, SshKeyCmd, SwitchApplyArgs,
+    SwitchCmd, SwitchPresetArg, TlsCmd,
 };
 use crate::fork::{
     self, About, Relation, Source, SourceKind, Sources, SINCE_ADDRESS, SINCE_CONFIG,
@@ -2255,6 +2255,402 @@ mod tls_tests {
             format!("{error}").contains("does not look like a PEM private key"),
             "{error}"
         );
+    }
+}
+
+/// The daemon's path for root's SSH keys.
+const SSH_KEYS_PATH: &str = "access/ssh-keys";
+
+/// A key file is one line. The daemon refuses a request over this size too.
+const MAX_KEY_FILE_BYTES: u64 = 16 * 1024;
+
+/// The one public key line in `text`, or why it is not sent. No message
+/// repeats the text: it may be a private key picked by mistake.
+///
+/// Whether the line is a key the board accepts is the daemon's to say.
+fn public_key_line<'a>(text: &'a str, name: &str) -> Result<&'a str> {
+    // The same marks the daemon looks for. The last one is an OpenSSH private
+    // key pasted without its first line.
+    if (text.contains("BEGIN") && text.contains("PRIVATE KEY"))
+        || text.contains("PuTTY-User-Key-File")
+        || text.contains("b3BlbnNzaC1rZXktdjE")
+    {
+        bail!(
+            "{name} holds a private key. Nothing was sent. Use the public key, the .pub file \
+             beside it."
+        );
+    }
+    let mut lines = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'));
+    let Some(line) = lines.next() else {
+        bail!("{name} holds no key. Nothing was sent.");
+    };
+    if lines.next().is_some() {
+        bail!(
+            "{name} holds more than one line. Nothing was sent: give one key, on one line, as \
+             in a .pub file."
+        );
+    }
+    Ok(line)
+}
+
+/// Read a key file, or stdin for `-`, and return the line to send.
+fn read_public_key(file: &std::path::Path) -> Result<String> {
+    let (name, input): (String, Box<dyn std::io::Read>) = if file.as_os_str() == "-" {
+        ("stdin".into(), Box::new(std::io::stdin().lock()))
+    } else {
+        let open =
+            std::fs::File::open(file).with_context(|| format!("reading {}", file.display()))?;
+        (file.display().to_string(), Box::new(open))
+    };
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(input, MAX_KEY_FILE_BYTES + 1),
+        &mut bytes,
+    )
+    .with_context(|| format!("reading {name}"))?;
+    if bytes.len() as u64 > MAX_KEY_FILE_BYTES {
+        bail!("{name} is larger than 16 KiB, so it is not a public key. Nothing was sent.");
+    }
+    let Ok(text) = String::from_utf8(bytes) else {
+        bail!("{name} is not a text file. Nothing was sent.");
+    };
+    public_key_line(&text, &name).map(str::to_owned)
+}
+
+/// Text from the board's `authorized_keys`, with every character that would
+/// move the cursor, reorder the line or break it written out.
+fn escaped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control()
+            || matches!(
+                c,
+                '\u{061c}'
+                    | '\u{200e}'
+                    | '\u{200f}'
+                    | '\u{2028}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+        {
+            out.push_str(&format!("\\u{:04x}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// One key of the board's list, ready to print.
+struct SshKey {
+    kind: String,
+    bits: String,
+    fingerprint: String,
+    comment: String,
+    mark: &'static str,
+}
+
+fn ssh_keys(listing: &serde_json::Value) -> Result<Vec<SshKey>> {
+    use serde_json::Value;
+    let keys = listing
+        .get("keys")
+        .and_then(Value::as_array)
+        .context("ssh-key: the board's answer has no `keys` list")?;
+    Ok(keys
+        .iter()
+        .map(|key| {
+            let text = |name| escaped(key.get(name).and_then(Value::as_str).unwrap_or(""));
+            let flag = |name| key.get(name).and_then(Value::as_bool).unwrap_or(false);
+            SshKey {
+                kind: text("type"),
+                bits: key
+                    .get("bits")
+                    .and_then(Value::as_u64)
+                    .map_or_else(|| "-".into(), |bits| bits.to_string()),
+                fingerprint: text("fingerprint"),
+                comment: text("comment"),
+                // A `cert-authority` line has options by definition, and
+                // the stronger word is the one to show.
+                mark: match (flag("cert_authority"), flag("options")) {
+                    (true, _) => "cert-authority",
+                    (false, true) => "options",
+                    (false, false) => "-",
+                },
+            }
+        })
+        .collect())
+}
+
+fn ssh_key_lines(listing: &serde_json::Value) -> Result<Vec<String>> {
+    let keys = ssh_keys(listing)?;
+    let unreadable: Vec<String> = listing
+        .get("unreadable_lines")
+        .and_then(serde_json::Value::as_array)
+        .map(|lines| {
+            lines
+                .iter()
+                .filter_map(serde_json::Value::as_u64)
+                .map(|n| n.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut out = Vec::new();
+    if keys.is_empty() {
+        // With a line nobody here can read, whether a key logs in is not known.
+        out.push(if unreadable.is_empty() {
+            "no SSH keys: SSH login needs the password".to_string()
+        } else {
+            "no SSH keys the board can read".to_string()
+        });
+    } else {
+        let width = |head: &str, field: fn(&SshKey) -> &str| {
+            keys.iter()
+                .map(|k| field(k).chars().count())
+                .fold(head.len(), usize::max)
+        };
+        let kind = width("TYPE", |k| &k.kind);
+        let bits = width("BITS", |k| &k.bits);
+        let print = width("FINGERPRINT", |k| &k.fingerprint);
+        let mark = width("MARK", |k| k.mark);
+        let row = |a: &str, b: &str, c: &str, d: &str, e: &str| {
+            format!("{a:<kind$}  {b:>bits$}  {c:<print$}  {d:<mark$}  {e}")
+                .trim_end()
+                .to_string()
+        };
+        out.push(row("TYPE", "BITS", "FINGERPRINT", "MARK", "COMMENT"));
+        out.extend(
+            keys.iter()
+                .map(|k| row(&k.kind, &k.bits, &k.fingerprint, k.mark, &k.comment)),
+        );
+    }
+    if !unreadable.is_empty() {
+        out.push(format!(
+            "the board cannot read these lines of root's authorized_keys, and leaves them as \
+             they are: {}",
+            unreadable.join(", ")
+        ));
+    }
+    Ok(out)
+}
+
+/// What the question before a removal says.
+fn removal_summary(keys: &[SshKey], fingerprint: &str) -> Result<String> {
+    let (going, staying): (Vec<_>, Vec<_>) =
+        keys.iter().partition(|k| k.fingerprint == fingerprint);
+    let Some(first) = going.first() else {
+        bail!("ssh-key remove: no key with that fingerprint. `tpi ssh-key list` shows them.");
+    };
+    let mut comments: Vec<String> = Vec::new();
+    for key in &going {
+        let comment = if key.comment.is_empty() {
+            "no comment".to_string()
+        } else {
+            format!("\"{}\"", key.comment)
+        };
+        if !comments.contains(&comment) {
+            comments.push(comment);
+        }
+    }
+    let mut summary = format!(
+        "remove the {} key {} ({})",
+        first.kind,
+        first.fingerprint,
+        comments.join(", ")
+    );
+    if going.len() > 1 {
+        summary.push_str(&format!(", on {} lines", going.len()));
+    }
+    if staying.is_empty() {
+        summary.push_str("\nIt is the last key: SSH login then needs the password.");
+    }
+    Ok(summary)
+}
+
+/// `tpi ssh-key list | add | remove` -- who may log in as root over SSH.
+pub async fn ssh_key_cmd(
+    request: &Request,
+    client: &Client,
+    cmd: &SshKeyCmd,
+    json: bool,
+) -> Result<u8> {
+    use serde_json::Value;
+
+    let call = |method: Method, body: Option<Value>, what: &'static str| async move {
+        fork::call_path_unsanitized(request, client, method, SSH_KEYS_PATH, body.as_ref(), what)
+            .await
+    };
+
+    match cmd {
+        SshKeyCmd::List => {
+            let listing = call(Method::GET, None, "ssh-key list").await?;
+            if json {
+                return printed_json(&crate::sanitize::json(listing));
+            }
+            for line in ssh_key_lines(&listing)? {
+                println!("{line}");
+            }
+        }
+
+        SshKeyCmd::Add { file } => {
+            // Read and checked before anything is sent.
+            let key = read_public_key(file)?;
+            let body = serde_json::json!({ "key": key });
+            let answer = call(Method::POST, Some(body), "ssh-key add").await?;
+            if json {
+                return printed_json(&crate::sanitize::json(answer));
+            }
+            let added = answer
+                .get("added")
+                .and_then(Value::as_bool)
+                .context("ssh-key add: the board's answer does not say what it did")?;
+            let fingerprint = answer
+                .pointer("/key/fingerprint")
+                .and_then(Value::as_str)
+                .context("ssh-key add: the board's answer has no fingerprint")?;
+            let fingerprint = escaped(fingerprint);
+            if added {
+                println!("added {fingerprint}");
+            } else {
+                println!("{fingerprint} was there already; nothing changed");
+            }
+        }
+
+        SshKeyCmd::Remove { fingerprint, yes } => {
+            if !yes {
+                // A question would end up inside the JSON, and a removal
+                // nobody was asked about is not what `--json` means.
+                if json {
+                    bail!("ssh-key remove: pass --yes together with --json");
+                }
+                let listing = call(Method::GET, None, "ssh-key remove").await?;
+                let summary = removal_summary(&ssh_keys(&listing)?, fingerprint)?;
+                if !confirm(
+                    &summary,
+                    "refusing to remove without confirmation; pass --yes for a non-interactive run",
+                )? {
+                    println!("cancelled");
+                    return Ok(0);
+                }
+            }
+            let body = serde_json::json!({ "fingerprint": fingerprint });
+            let answer = call(Method::DELETE, Some(body), "ssh-key remove").await?;
+            if json {
+                return printed_json(&crate::sanitize::json(answer));
+            }
+            let left = answer
+                .get("keys")
+                .and_then(Value::as_u64)
+                .context("ssh-key remove: the board's answer does not say what is left")?;
+            println!("removed {}", escaped(fingerprint));
+            if left == 0 {
+                println!("no keys left: SSH login now needs the password");
+            }
+        }
+    }
+
+    Ok(0)
+}
+
+#[cfg(test)]
+mod ssh_key_tests {
+    use super::{escaped, public_key_line, removal_summary, ssh_key_lines, ssh_keys};
+    use serde_json::json;
+
+    const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5 ada@laptop";
+
+    fn refused(text: &str) -> String {
+        public_key_line(text, "f").unwrap_err().to_string()
+    }
+
+    #[test]
+    fn one_line_is_taken_without_its_line_ending_and_comment_lines() {
+        for text in [
+            KEY.to_string(),
+            format!("{KEY}\n"),
+            format!("# laptop\r\n\r\n{KEY}\r\n"),
+        ] {
+            assert_eq!(public_key_line(&text, "f").unwrap(), KEY);
+        }
+    }
+
+    #[test]
+    fn a_private_key_is_refused_and_not_repeated() {
+        for text in [
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nc2VjcmV0\n",
+            "PuTTY-User-Key-File-3: ssh-ed25519\nc2VjcmV0\n",
+            "b3BlbnNzaC1rZXktdjEAAAAAc2VjcmV0",
+        ] {
+            let message = refused(text);
+            assert!(message.contains(".pub"), "{message}");
+            assert!(!message.contains("c2VjcmV0"), "{message}");
+        }
+    }
+
+    #[test]
+    fn nothing_and_two_keys_are_refused() {
+        assert!(refused("").contains("holds no key"));
+        assert!(refused(" \n# only a comment\n").contains("holds no key"));
+        assert!(refused(&format!("{KEY}\n{KEY}\n")).contains("more than one"));
+    }
+
+    fn listing() -> serde_json::Value {
+        json!({
+            "keys": [
+                {"fingerprint": "SHA256:aaa", "type": "ssh-ed25519", "comment": "ada@laptop",
+                 "bits": 256, "options": false, "cert_authority": false},
+                {"fingerprint": "SHA256:bbb", "type": "ssh-rsa", "comment": "",
+                 "bits": null, "options": true, "cert_authority": true}
+            ],
+            "unreadable_lines": [3, 7]
+        })
+    }
+
+    #[test]
+    fn the_table_marks_restricted_lines_and_names_unreadable_ones() {
+        let lines = ssh_key_lines(&listing()).unwrap();
+        assert_eq!(
+            lines[..3],
+            [
+                "TYPE         BITS  FINGERPRINT  MARK            COMMENT",
+                "ssh-ed25519   256  SHA256:aaa   -               ada@laptop",
+                "ssh-rsa         -  SHA256:bbb   cert-authority",
+            ]
+        );
+        assert!(lines[3].ends_with(": 3, 7"), "{lines:?}");
+    }
+
+    #[test]
+    fn an_empty_list_promises_password_login_only_when_every_line_is_read() {
+        let lines = ssh_key_lines(&json!({"keys": [], "unreadable_lines": []})).unwrap();
+        assert_eq!(lines, ["no SSH keys: SSH login needs the password"]);
+        let lines = ssh_key_lines(&json!({"keys": [], "unreadable_lines": [1]})).unwrap();
+        assert!(!lines[0].contains("password"), "{lines:?}");
+        assert!(ssh_key_lines(&json!({})).is_err());
+    }
+
+    #[test]
+    fn a_comment_cannot_write_to_the_terminal() {
+        assert_eq!(
+            escaped("a\u{1b}[2J\tb\r\n\u{9b}\u{202e}\u{2028} é"),
+            "a\\u001b[2J\\u0009b\\u000d\\u000a\\u009b\\u202e\\u2028 é"
+        );
+    }
+
+    #[test]
+    fn the_question_names_the_comment_and_says_when_it_is_the_last_key() {
+        let keys = ssh_keys(&listing()).unwrap();
+        let summary = removal_summary(&keys, "SHA256:aaa").unwrap();
+        assert!(summary.contains("\"ada@laptop\""), "{summary}");
+        assert!(!summary.contains("last key"), "{summary}");
+        let summary = removal_summary(&keys[..1], "SHA256:aaa").unwrap();
+        assert!(
+            summary.contains("SSH login then needs the password"),
+            "{summary}"
+        );
+        assert!(removal_summary(&keys, "SHA256:zzz").is_err());
     }
 }
 

@@ -76,6 +76,20 @@ anyone else can read or write is refused. `--password`, `--password-file` and
 when one of the other two is given. Without `--user`, tpi asks for the user
 name.
 
+## SSH keys
+
+These commands manage who may log in as `root` on the BMC over SSH. They need
+bmcd v2.56.0 or newer on the board.
+
+```shell
+tpi ssh-key list
+tpi ssh-key add ~/.ssh/id_ed25519.pub   # or `-` to read from stdin
+tpi ssh-key remove SHA256:...           # asks first; --yes does not
+```
+
+`add` takes one public key. A private key is refused before anything is sent.
+With `--json`, `remove` needs `--yes`.
+
 ## Installation
 
 `tpi` is built and released by this fork. Its releases are at

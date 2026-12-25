@@ -187,6 +187,10 @@ pub enum Commands {
     #[command(arg_required_else_help = true)]
     Tls(TlsArgs),
 
+    /// The SSH keys that may log in as root on the BMC
+    #[command(arg_required_else_help = true)]
+    SshKey(SshKeyArgs),
+
     /// The on-board Ethernet switch: which ports can talk to which
     #[command(arg_required_else_help = true)]
     Network(NetworkArgs),
@@ -750,6 +754,38 @@ pub struct TlsInstallArgs {
     /// Read and sent; never printed, and never written to the board's log.
     #[arg(long, value_name = "FILE")]
     pub key: PathBuf,
+}
+
+#[derive(Args, Clone)]
+pub struct SshKeyArgs {
+    #[command(subcommand)]
+    pub cmd: SshKeyCmd,
+}
+
+#[derive(Subcommand, Clone)]
+pub enum SshKeyCmd {
+    /// The keys in root's `authorized_keys` on the board
+    List,
+
+    /// Let one more key log in as root
+    #[command(arg_required_else_help = true)]
+    Add {
+        /// A file with one public key, as in `~/.ssh/id_ed25519.pub`. `-`
+        /// reads it from stdin. No key is picked for you.
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+    },
+
+    /// Stop a key from logging in. Asks first.
+    #[command(arg_required_else_help = true)]
+    Remove {
+        /// As `tpi ssh-key list` shows it: SHA256:...
+        #[arg(value_name = "FINGERPRINT")]
+        fingerprint: String,
+        /// Do not ask for confirmation. Needed with `--json`.
+        #[arg(short, long)]
+        yes: bool,
+    },
 }
 
 #[derive(Args, Clone)]
