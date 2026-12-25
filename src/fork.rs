@@ -46,6 +46,13 @@ use crate::request::Request;
 /// the rack. Being behind is the ordinary case, so it gets a real message
 /// rather than an error path.
 pub const SINCE_FIRMWARE_CATALOGUE: &str = "2.8.0";
+/// `type=firmware_slots` arrived with 2.4.0.
+pub const SINCE_FIRMWARE_SLOTS: &str = "2.4.0";
+/// `type=network` with `opt=get`: the switch ports' link state, since 2.4.0.
+pub const SINCE_PORT_LINKS: &str = "2.4.0";
+/// `type=node_info` is older, but a board names its bmcd version in `about`
+/// only from 2.3.5, so an older one cannot be told apart.
+pub const SINCE_NODE_INFO: &str = "2.3.5";
 /// `type=firmware_unstage`: cancelling a staged update.
 pub const SINCE_FIRMWARE_UNSTAGE: &str = "2.51.0";
 pub const SINCE_THERMAL: &str = "2.5.0";

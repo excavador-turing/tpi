@@ -15,6 +15,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **`tpi firmware slots`** shows both firmware slots: what runs, what a
+  rollback lands on, what is staged for the next boot, and what the last
+  update check said. `--json` prints the board's answer. It needs bmcd 2.4.0
+  or newer.
+- **`tpi nodes`** shows each node's name, module name and how long it has been
+  powered on. `--json` prints the board's answer. It needs bmcd 2.3.5 or newer.
+- **`tpi eth status`** shows link, speed and duplex of every switch port.
+  `--json` adds the byte and error counters. It needs bmcd 2.4.0 or newer.
+- **`tpi firmware install --allow-downgrade`** lets the board install a version
+  that is not newer than the running one. It still asks before it installs.
+
+### Fixed
+
+- **`tpi reboot --help` is up to date for a v2.4 board.** It said a reboot
+  always power-cycles the compute modules there. With firmware v2.65.0 or
+  newer they keep their power when the reboot is a kexec, which is the normal
+  case. A reboot through U-Boot still power-cycles them.
+- **`tpi firmware list` no longer says "reboot to take it" for an update that
+  will not boot**, when only a note about it is left on the board.
+
 ### Changed
 
 - **A release no longer waits for a Mac.** GitHub sometimes has no free Mac

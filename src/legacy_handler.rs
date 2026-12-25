@@ -156,6 +156,12 @@ impl LegacyHandler {
             Commands::About => {
                 return fork_cmd::about(&self.request, &self.client, self.json).await
             }
+            Commands::Nodes => {
+                return fork_cmd::nodes(&self.request, &self.client, self.json).await
+            }
+            Commands::Eth(args) if args.cmd == EthCmd::Status => {
+                return fork_cmd::eth_status(&self.request, &self.client, self.json).await
+            }
             Commands::Thermal => {
                 return fork_cmd::thermal(&self.request, &self.client, self.json).await
             }
@@ -207,6 +213,9 @@ impl LegacyHandler {
                 Some(FirmwareCmd::Unstage) => {
                     return fork_cmd::unstage(&self.request, &self.client, self.json).await
                 }
+                Some(FirmwareCmd::Slots) => {
+                    return fork_cmd::slots(&self.request, &self.client, self.json).await
+                }
                 Some(FirmwareCmd::Install(a)) => {
                     return fork_cmd::install(&self.request, &self.client, a, self.json).await
                 }
@@ -247,6 +256,7 @@ impl LegacyHandler {
             // arm that would also swallow a genuinely new command.
             Commands::About
             | Commands::Health
+            | Commands::Nodes
             | Commands::Sdcard(_)
             | Commands::Thermal
             | Commands::Hostname(_)
@@ -369,6 +379,9 @@ impl LegacyHandler {
                     .append_pair("type", "network")
                     .append_pair("cmd", "reset");
             }
+            // A read with its own table and version gate, returned from the
+            // first match above.
+            EthCmd::Status => unreachable!("handled by the fork dispatch"),
         }
 
         self.response_printer = Some(result_printer);
@@ -877,6 +890,13 @@ impl LegacyHandler {
 }
 
 fn print_power_status_nodes(map: &serde_json::Value) -> anyhow::Result<()> {
+    for line in power_status_lines(map)? {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+fn power_status_lines(map: &serde_json::Value) -> anyhow::Result<Vec<String>> {
     let results = map
         .get("result")
         .context("API error")?
@@ -887,6 +907,7 @@ fn print_power_status_nodes(map: &serde_json::Value) -> anyhow::Result<()> {
         .as_object()
         .context("response parse error")?;
 
+    let mut lines = Vec::new();
     for (key, value) in results {
         // The daemon answers "1", "0", or "Unknown" for a rail it could not
         // read -- its own schema says so. Parsing straight to a number turned
@@ -898,10 +919,14 @@ fn print_power_status_nodes(map: &serde_json::Value) -> anyhow::Result<()> {
             "0" => "off",
             other => other,
         };
-        println!("{}: {}", strip_controls(key), strip_controls(status));
+        lines.push(format!(
+            "{}: {}",
+            strip_controls(key),
+            strip_controls(status)
+        ));
     }
 
-    Ok(())
+    Ok(lines)
 }
 
 fn result_printer(result: &serde_json::Value) -> anyhow::Result<()> {
@@ -1173,7 +1198,7 @@ mod flash_status_tests {
 
 #[cfg(test)]
 mod printer_tests {
-    use super::{info_printer, print_power_status_nodes, uart_printer};
+    use super::{info_printer, power_status_lines, print_power_status_nodes, uart_printer};
 
     #[test]
     fn an_empty_power_array_is_an_error() {
@@ -1194,6 +1219,19 @@ mod printer_tests {
         let err = uart_printer(&serde_json::json!({"result": "serial port failed"})).unwrap_err();
         let text = err.to_string();
         assert!(text.contains("uart"), "{text}");
+    }
+
+    /// bmcd answers "Unknown" for a rail it could not read. Reading every
+    /// value as a number failed the whole command with "invalid digit".
+    #[test]
+    fn an_unknown_power_rail_is_printed_not_refused() {
+        let answer = serde_json::json!({"result": [{
+            "node1": "1", "node2": "0", "node3": "Unknown", "node4": "1"
+        }]});
+        assert_eq!(
+            power_status_lines(&answer).unwrap(),
+            ["node1: On", "node2: off", "node3: Unknown", "node4: On"]
+        );
     }
 
     #[test]

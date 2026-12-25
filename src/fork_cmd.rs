@@ -32,9 +32,11 @@ use crate::cli::{
 };
 use crate::fork::{
     self, About, Relation, Source, SourceKind, Sources, SINCE_ADDRESS, SINCE_CONFIG,
-    SINCE_FIRMWARE_CATALOGUE, SINCE_FIRMWARE_UNSTAGE, SINCE_HOSTNAME, SINCE_NTP, SINCE_THERMAL,
+    SINCE_FIRMWARE_CATALOGUE, SINCE_FIRMWARE_SLOTS, SINCE_FIRMWARE_UNSTAGE, SINCE_HOSTNAME,
+    SINCE_NODE_INFO, SINCE_NTP, SINCE_PORT_LINKS, SINCE_THERMAL,
 };
 use crate::request::Request;
+use crate::sanitize::strip_controls;
 
 /// `tpi firmware check` exits with this when an upgrade exists, so
 /// `tpi firmware check || notify-me` works from cron without parsing text.
@@ -154,12 +156,8 @@ pub async fn list(request: &Request, client: &Client, args: &ListArgs, json: boo
     // and `firmware list` would cheerfully report the old version as running
     // with nothing to say an install had been attempted and refused.
     if let Ok(slots) = fork::slots(request, client).await {
-        if let Some(staged) = slots
-            .get("staged")
-            .and_then(|s| s.get("version"))
-            .and_then(|v| v.as_str())
-        {
-            println!("staged  {staged}  (reboot to take it)");
+        if let Some(line) = list_staged_line(&slots) {
+            println!("{line}");
         }
         if let Some(promotion) = slots.get("last_promotion") {
             let message = promotion
@@ -435,7 +433,7 @@ pub async fn install(
         }
     };
 
-    let (pairs, local, summary, staged_version) = if let Some((si, ci)) = resolved {
+    let (mut pairs, local, summary, staged_version) = if let Some((si, ci)) = resolved {
         let source = &catalog.sources[si];
         let candidate = &source.candidates[ci];
 
@@ -481,6 +479,10 @@ pub async fn install(
         )
     };
 
+    if args.allow_downgrade {
+        permit_downgrade(&mut pairs, local);
+    }
+
     if !args.yes
         && !json
         && !confirm(
@@ -522,6 +524,135 @@ pub async fn install(
 
     println!("staged {staged_version}; reboot to take it");
     Ok(0)
+}
+
+/// `tpi firmware slots`: the A/B slots, as a person reads them.
+pub async fn slots(request: &Request, client: &Client, json: bool) -> Result<u8> {
+    gate(request, client, "firmware slots", SINCE_FIRMWARE_SLOTS).await?;
+    let value = fork::slots(request, client).await?;
+
+    if json {
+        return printed_json(&value);
+    }
+
+    for line in slot_lines(&value) {
+        println!("{line}");
+    }
+    Ok(0)
+}
+
+/// The name of the image the staged note is about: its tag, or else its file.
+fn staged_note_name(slots: &serde_json::Value) -> Option<String> {
+    let note = slots.get("staged")?;
+    ["version", "file"]
+        .iter()
+        .find_map(|key| note.get(key).and_then(serde_json::Value::as_str))
+        .map(|name| strip_controls(name).into_owned())
+}
+
+/// A note with nothing armed: `update_staged` is false.
+fn left_note_words(name: &str) -> String {
+    format!("nothing (a note about {name} is left, and it will not boot)")
+}
+
+/// The staged line of `firmware list`. A daemon that does not say
+/// `update_staged` is taken at the word of its note, as before.
+fn list_staged_line(slots: &serde_json::Value) -> Option<String> {
+    if slots
+        .get("update_staged")
+        .and_then(serde_json::Value::as_bool)
+        == Some(false)
+    {
+        let name = staged_note_name(slots)?;
+        return Some(format!("staged  {}", left_note_words(&name)));
+    }
+    let version = slots.get("staged")?.get("version")?.as_str()?;
+    Some(format!(
+        "staged  {}  (reboot to take it)",
+        strip_controls(version)
+    ))
+}
+
+/// One line per question. A field the board could not read is said to be not
+/// known; it is never turned into "no".
+fn slot_lines(value: &serde_json::Value) -> Vec<String> {
+    use serde_json::Value;
+
+    if value.get("present").and_then(Value::as_bool) == Some(false) {
+        return vec!["this board reports no firmware slots".to_string()];
+    }
+
+    let text = |v: &Value, key: &str| {
+        v.get(key)
+            .and_then(Value::as_str)
+            .map(|s| strip_controls(s).into_owned())
+    };
+    let row = |label: &str, what: String| format!("{label:<10} {what}");
+
+    let slot = |key: &str| match value.get(key).filter(|s| !s.is_null()) {
+        None => "not known".to_string(),
+        Some(s) => {
+            let version = text(s, "version").unwrap_or_else(|| "version not known".to_string());
+            let mut about = Vec::new();
+            if let Some(volume) = text(s, "volume") {
+                about.push(format!("volume {volume}"));
+            }
+            if let Some(size) = s.get("size_bytes").and_then(Value::as_u64) {
+                about.push(format_bytes(size));
+            }
+            if about.is_empty() {
+                version
+            } else {
+                format!("{version}  ({})", about.join(", "))
+            }
+        }
+    };
+
+    let note = value.get("staged").filter(|s| !s.is_null());
+    let name = staged_note_name(value);
+    let staged = match value.get("update_staged").and_then(Value::as_bool) {
+        Some(true) => {
+            let mut line = name.unwrap_or_else(|| "an update".to_string());
+            if let Some(source) = note.and_then(|s| text(s, "source")) {
+                line.push_str(&format!(" from {source}"));
+            }
+            line.push_str("; reboot to take it");
+            line
+        }
+        Some(false) => match name {
+            Some(name) => left_note_words(&name),
+            None => "nothing".to_string(),
+        },
+        None => "not known (the board could not read its boot settings)".to_string(),
+    };
+
+    let mut lines = vec![
+        row("running", slot("running")),
+        row("rollback", slot("rollback")),
+        row("staged", staged),
+    ];
+
+    if let Some(promotion) = value.get("last_promotion").filter(|p| !p.is_null()) {
+        let said: Vec<String> = [text(promotion, "timestamp"), text(promotion, "message")]
+            .into_iter()
+            .flatten()
+            .collect();
+        lines.push(row("last check", said.join("  ")));
+    }
+
+    if let Some(history) = value.get("promotion_history").filter(|h| !h.is_null()) {
+        let count = |key: &str| history.get(key).and_then(Value::as_u64);
+        if let (Some(attempts), Some(kept), Some(rolled_back)) =
+            (count("attempts"), count("promoted"), count("rolled_back"))
+        {
+            lines.push(row(
+                "updates",
+                format!("{attempts} checked: {kept} kept, {rolled_back} rolled back"),
+            ));
+        }
+    }
+
+    lines
 }
 
 /// `tpi firmware unstage`: cancel a staged update (BMC-Firmware#124).
@@ -633,6 +764,128 @@ fn install_request(
         pairs.push(("force", "1".to_string()));
     }
     Ok(pairs)
+}
+
+/// Passes `--allow-downgrade` on to the board. Only `firmware_install` reads
+/// it: an image already on the board goes to the transfer endpoint, which
+/// installs whatever it is given.
+fn permit_downgrade(pairs: &mut Vec<(&'static str, String)>, local: bool) {
+    if !local {
+        pairs.push(("allow_downgrade", "1".to_string()));
+    }
+}
+
+/// `tpi nodes`: what the board has stored about each node.
+pub async fn nodes(request: &Request, client: &Client, json: bool) -> Result<u8> {
+    gate(request, client, "nodes", SINCE_NODE_INFO).await?;
+    let value = fork::get(request, client, &[("type", "node_info")]).await?;
+
+    if json {
+        return printed_json(&value);
+    }
+
+    for line in node_lines(&value)? {
+        println!("{line}");
+    }
+    Ok(0)
+}
+
+/// The answer is a list of four, node 1 first. A name nobody stored is "not
+/// set". There is no power-on time for a node that is off, and none when the
+/// board could not tell, so that one is "not known".
+fn node_lines(value: &serde_json::Value) -> Result<Vec<String>> {
+    use serde_json::Value;
+
+    let nodes = value
+        .as_array()
+        .context("the board did not answer with node information")?;
+    let row = |node: &str, name: &str, module: &str, on: &str| {
+        format!("{node:<5} {name:<20} {module:<20} {on}")
+    };
+
+    let mut lines = vec![row("node", "name", "module", "powered on for")];
+    for (index, node) in nodes.iter().enumerate() {
+        let text = |key: &str| {
+            node.get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map_or_else(|| "not set".to_string(), |s| strip_controls(s).into_owned())
+        };
+        let on = node
+            .get("power_on_time")
+            .and_then(Value::as_u64)
+            .map_or_else(|| "not known".to_string(), format_seconds);
+        lines.push(row(
+            &(index + 1).to_string(),
+            &text("name"),
+            &text("module_name"),
+            &on,
+        ));
+    }
+    Ok(lines)
+}
+
+/// `tpi eth status`: the switch ports as the kernel sees them.
+pub async fn eth_status(request: &Request, client: &Client, json: bool) -> Result<u8> {
+    gate(request, client, "eth status", SINCE_PORT_LINKS).await?;
+    let value = fork::get(request, client, &[("type", "network")]).await?;
+
+    if json {
+        return printed_json(&value);
+    }
+
+    for line in port_lines(&value)? {
+        println!("{line}");
+    }
+    Ok(0)
+}
+
+/// A port with no link has no speed and no duplex, so they are a dash. Where
+/// the board could not read a value, it is "not known".
+fn port_lines(value: &serde_json::Value) -> Result<Vec<String>> {
+    use serde_json::Value;
+
+    let ports = value
+        .get("ports")
+        .and_then(Value::as_array)
+        .context("the board did not answer with its switch ports")?;
+    let row = |port: &str, link: &str, speed: &str, duplex: &str| {
+        format!("{port:<6} {link:<10} {speed:<11} {duplex}")
+    };
+
+    let mut lines = vec![row("port", "link", "speed", "duplex")];
+    for port in ports {
+        let name = port.get("name").and_then(Value::as_str).unwrap_or("?");
+        let name = strip_controls(name);
+        if port.get("present").and_then(Value::as_bool) == Some(false) {
+            lines.push(format!(
+                "{name:<6} not present (the switch driver did not register it)"
+            ));
+            continue;
+        }
+
+        let link = port.get("link").and_then(Value::as_bool);
+        let missing = if link == Some(false) {
+            "-"
+        } else {
+            "not known"
+        };
+        let speed = port
+            .get("speed_mbps")
+            .and_then(Value::as_u64)
+            .map_or_else(|| missing.to_string(), |mbps| format!("{mbps} Mb/s"));
+        let duplex = port
+            .get("duplex")
+            .and_then(Value::as_str)
+            .map_or_else(|| missing.to_string(), |d| strip_controls(d).into_owned());
+        let link = match link {
+            Some(true) => "up",
+            Some(false) => "down",
+            None => "not known",
+        };
+        lines.push(row(&name, link, &speed, &duplex));
+    }
+    Ok(lines)
 }
 
 pub async fn sources(
@@ -1623,6 +1876,7 @@ mod tests {
             source: source.map(str::to_string),
             yes: true,
             force: false,
+            allow_downgrade: false,
         }
     }
 
@@ -2890,6 +3144,244 @@ mod switch_tests {
         .expect_err("that is not a document");
         assert!(format!("{error}").contains("is not a switch document"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod downgrade_tests {
+    use super::*;
+
+    #[test]
+    fn the_permission_goes_only_to_the_endpoint_that_reads_it() {
+        let mut pairs = blind_request("fork", "v2.0.0", false);
+        assert!(!pairs.iter().any(|(k, _)| *k == "allow_downgrade"));
+        permit_downgrade(&mut pairs, false);
+        assert!(pairs.contains(&("allow_downgrade", "1".to_string())));
+
+        let mut local = vec![("type", "firmware".to_string())];
+        permit_downgrade(&mut local, true);
+        assert_eq!(local.len(), 1);
+    }
+
+    #[test]
+    fn the_flag_does_not_stand_for_yes() {
+        let cli =
+            crate::cli::parse_from(["tpi", "firmware", "install", "v2.0.0", "--allow-downgrade"])
+                .unwrap();
+        let Some(crate::cli::Commands::Firmware(firmware)) = cli.command else {
+            panic!("not a firmware command");
+        };
+        let Some(crate::cli::FirmwareCmd::Install(args)) = firmware.cmd else {
+            panic!("not an install");
+        };
+        assert!(args.allow_downgrade);
+        assert!(!args.yes);
+    }
+}
+
+/// The shapes are bmcd's `NodeInfos` and `{"ports": [SwitchPort]}`.
+#[cfg(test)]
+mod node_and_port_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn nodes_are_numbered_and_what_is_absent_is_said() {
+        let answer = json!([
+            { "name": "one\u{1b}[2J", "module_name": "CM4", "power_on_time": 183900, "uart_baud": null },
+            { "name": null, "module_name": null, "power_on_time": null, "uart_baud": null },
+            { "name": "three", "module_name": null, "power_on_time": 0, "uart_baud": 9600 },
+            { "name": null, "module_name": "RK1", "power_on_time": null, "uart_baud": null }
+        ]);
+        let lines = node_lines(&answer).unwrap();
+        let words: Vec<String> = lines
+            .iter()
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        assert_eq!(
+            words,
+            [
+                "node name module powered on for",
+                "1 one[2J CM4 2d 3h",
+                "2 not set not set not known",
+                "3 three not set 0m",
+                "4 not set RK1 not known",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_answer_that_is_not_a_list_of_nodes_is_an_error() {
+        assert!(node_lines(&json!({})).is_err());
+    }
+
+    fn port(name: &str, present: bool, link: serde_json::Value) -> serde_json::Value {
+        json!({
+            "name": name, "kind": "node", "present": present, "link": link,
+            "operstate": null, "speed_mbps": null, "duplex": null,
+            "rx_bytes": null, "tx_bytes": null, "rx_errors": null, "tx_errors": null
+        })
+    }
+
+    #[test]
+    fn a_port_that_is_down_and_a_port_not_read_are_different() {
+        let mut up = port("node1", true, json!(true));
+        up["speed_mbps"] = json!(1000);
+        up["duplex"] = json!("full");
+        let answer = json!({ "ports": [
+            up,
+            port("ge1", true, json!(false)),
+            port("node2", true, json!(null)),
+            port("node3", false, json!(null)),
+        ]});
+        assert_eq!(
+            port_lines(&answer).unwrap(),
+            [
+                "port   link       speed       duplex",
+                "node1  up         1000 Mb/s   full",
+                "ge1    down       -           -",
+                "node2  not known  not known   not known",
+                "node3  not present (the switch driver did not register it)",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_answer_without_ports_is_an_error() {
+        assert!(port_lines(&json!("ok")).is_err());
+    }
+}
+
+/// The shapes are bmcd's `FirmwareSlots`, as serde writes it.
+#[cfg(test)]
+mod slots_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn board() -> serde_json::Value {
+        json!({
+            "present": true,
+            "running": {
+                "volume": "rootfs", "volume_id": 1,
+                "size_bytes": 37019648, "version": "v2.67.0"
+            },
+            "rollback": {
+                "volume": "rootfs_prev", "volume_id": 3,
+                "size_bytes": 37011456, "version": null
+            },
+            "update_staged": false,
+            "nextboot": null,
+            "last_promotion": null,
+            "staged": null
+        })
+    }
+
+    #[test]
+    fn both_slots_are_named_and_an_unread_version_is_said() {
+        assert_eq!(
+            slot_lines(&board()),
+            [
+                "running    v2.67.0  (volume rootfs, 35.3 MiB)",
+                "rollback   version not known  (volume rootfs_prev, 35.3 MiB)",
+                "staged     nothing",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_staged_update_and_the_history_are_shown() {
+        let mut value = board();
+        value["update_staged"] = json!(true);
+        value["staged"] = json!({
+            "version": "v2.68.0", "sha256": "00707f1f",
+            "staged_at": "2026-09-08T03:03:30Z", "source": "tpi-selfupdate", "file": null
+        });
+        value["last_promotion"] = json!({
+            "timestamp": "Tue Sep  8 23:29:57 UTC 2026",
+            "message": "FAILED: staged v0.0.1 but this image reports v2.8.1-rc1"
+        });
+        value["promotion_history"] = json!({ "attempts": 15, "rolled_back": 1, "promoted": 14 });
+        let lines = slot_lines(&value);
+        assert_eq!(
+            lines[2..],
+            [
+                "staged     v2.68.0 from tpi-selfupdate; reboot to take it",
+                "last check Tue Sep  8 23:29:57 UTC 2026  FAILED: staged v0.0.1 but this image \
+                 reports v2.8.1-rc1",
+                "updates    15 checked: 14 kept, 1 rolled back",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_left_over_note_is_not_a_staged_update() {
+        let mut value = board();
+        value["staged"] = json!({ "version": "v2.68.0" });
+        assert_eq!(
+            slot_lines(&value)[2],
+            "staged     nothing (a note about v2.68.0 is left, and it will not boot)"
+        );
+    }
+
+    #[test]
+    fn a_control_character_from_the_board_is_not_printed() {
+        let mut value = board();
+        value["running"]["version"] = json!("v2.67.0\u{1b}[2J");
+        let line = &slot_lines(&value)[0];
+        assert!(!line.contains('\u{1b}'), "{line:?}");
+        assert!(line.contains("v2.67.0[2J"), "{line:?}");
+    }
+
+    #[test]
+    fn list_does_not_offer_a_reboot_into_a_left_over_note() {
+        let value = json!({ "update_staged": false, "staged": { "version": "v2.68.0" } });
+        assert_eq!(
+            list_staged_line(&value).unwrap(),
+            "staged  nothing (a note about v2.68.0 is left, and it will not boot)"
+        );
+        let bare = json!({ "update_staged": false, "staged": null });
+        assert_eq!(list_staged_line(&bare), None);
+    }
+
+    #[test]
+    fn list_keeps_its_line_for_an_armed_update() {
+        let value = json!({ "update_staged": true, "staged": { "version": "v2.68.0" } });
+        assert_eq!(
+            list_staged_line(&value).unwrap(),
+            "staged  v2.68.0  (reboot to take it)"
+        );
+    }
+
+    #[test]
+    fn list_takes_the_note_when_the_board_does_not_say() {
+        for value in [
+            json!({ "staged": { "version": "v2.68.0" } }),
+            json!({ "update_staged": null, "staged": { "version": "v2.68.0" } }),
+        ] {
+            assert_eq!(
+                list_staged_line(&value).unwrap(),
+                "staged  v2.68.0  (reboot to take it)"
+            );
+        }
+    }
+
+    #[test]
+    fn unread_boot_settings_are_not_reported_as_nothing_staged() {
+        let mut value = board();
+        value["update_staged"] = json!(null);
+        value["rollback"] = json!(null);
+        let lines = slot_lines(&value);
+        assert_eq!(lines[1], "rollback   not known");
+        assert!(lines[2].starts_with("staged     not known"), "{}", lines[2]);
+    }
+
+    #[test]
+    fn a_board_without_slots_says_so() {
+        let value = json!({
+            "present": false, "running": null, "rollback": null,
+            "update_staged": null, "nextboot": null, "last_promotion": null, "staged": null
+        });
+        assert_eq!(slot_lines(&value), ["this board reports no firmware slots"]);
     }
 }
 
