@@ -46,6 +46,8 @@ use crate::request::Request;
 /// the rack. Being behind is the ordinary case, so it gets a real message
 /// rather than an error path.
 pub const SINCE_FIRMWARE_CATALOGUE: &str = "2.8.0";
+/// `type=firmware_slots` arrived with 2.9.0.
+pub const SINCE_FIRMWARE_SLOTS: &str = "2.9.0";
 /// `type=firmware_unstage`: cancelling a staged update.
 pub const SINCE_FIRMWARE_UNSTAGE: &str = "2.51.0";
 pub const SINCE_THERMAL: &str = "2.5.0";

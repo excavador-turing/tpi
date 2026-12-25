@@ -194,18 +194,19 @@ pub enum Commands {
     /// Print turing-pi info
     Info,
 
-    /// Reboot the BMC. On a v2.5 board the compute modules keep running; on a v2.4 board they are power-cycled.
+    /// Reboot the BMC. On a v2.5 board the compute modules keep running; a v2.4 board can power-cycle them.
     ///
-    /// Only this interface, the API and the consoles go away, for about half
-    /// a minute. On a v2.5 board the daemon adopts the live power state when
-    /// it comes back up, and this has been measured on every firmware flash
-    /// this estate has done: all four modules stayed powered and their
-    /// Kubernetes nodes never restarted. On a v2.4 board the same reboot
-    /// power-cycles all four compute modules, so shut them down first.
+    /// The web interface, the API and the consoles go away while the BMC
+    /// restarts.
     ///
-    /// This help used to say the nodes would lose power on every board. That
-    /// overstates the blast radius on v2.5, where a warning talks people out
-    /// of a reboot they should do, and the opposite claim is wrong on v2.4.
+    /// On a v2.5 board the compute modules keep their power.
+    ///
+    /// On a v2.4 board with firmware v2.65.0 or newer, they keep their power
+    /// when the reboot is a kexec, which is the normal case. If the board
+    /// restarts through U-Boot instead, or runs older firmware, expect all
+    /// modules to be power-cycled. Shut them down first unless you have seen
+    /// them stay up on your board. On the board, `kexec-reboot check` says
+    /// whether a reboot now would be a kexec.
     Reboot,
 }
 
@@ -350,6 +351,10 @@ pub enum FirmwareCmd {
     /// then, and trying again later is the whole remedy. With nothing staged it
     /// says so and succeeds.
     Unstage,
+
+    /// Show both firmware slots: what runs, what a rollback lands on, what is
+    /// staged for the next boot, and what the last update check said.
+    Slots,
 
     /// Ask whether a newer release exists.
     ///
@@ -978,6 +983,21 @@ mod password_source {
             flat.contains("One trailing newline is not part of the password"),
             "{help}"
         );
+    }
+
+    #[test]
+    fn reboot_help_does_not_promise_a_power_cycle_or_power_kept_on_v2_4() {
+        let mut command = Cli::command();
+        let help = command
+            .find_subcommand_mut("reboot")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("when the reboot is a kexec"), "{help}");
+        assert!(flat.contains("v2.65.0 or newer"), "{help}");
+        assert!(flat.contains("through U-Boot"), "{help}");
+        assert!(flat.contains("Shut them down first"), "{help}");
     }
 
     #[test]
