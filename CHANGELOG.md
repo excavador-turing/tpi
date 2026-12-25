@@ -15,6 +15,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [v3.3.0] — 2026-12-25
+
 ### Added
 
 - **`tpi ssh-key list`, `add` and `remove`** manage the SSH keys that may log
