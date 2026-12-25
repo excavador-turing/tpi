@@ -141,7 +141,7 @@ pub enum Commands {
     #[command(arg_required_else_help = true)]
     Flash(FlashArgs),
 
-    /// Configure the on-board Ethernet switch.
+    /// The on-board Ethernet switch: link state of its ports, and reset
     #[command(arg_required_else_help = true)]
     Eth(EthArgs),
 
@@ -193,6 +193,9 @@ pub enum Commands {
 
     /// Print turing-pi info
     Info,
+
+    /// Node names, module names and how long each node has been powered on
+    Nodes,
 
     /// Reboot the BMC. On a v2.5 board the compute modules keep running; a v2.4 board can power-cycle them.
     ///
@@ -249,7 +252,10 @@ pub enum PowerCmd {
 
 #[derive(ValueEnum, Clone, PartialEq, Eq)]
 pub enum EthCmd {
+    /// Reset the switch
     Reset,
+    /// Link, speed and duplex of every port. `--json` adds the counters
+    Status,
 }
 
 #[derive(ValueEnum, Clone, Copy, PartialEq, Eq)]
@@ -399,14 +405,10 @@ pub struct ListArgs {
 
 #[derive(Args, Clone)]
 pub struct InstallArgs {
-    /// A version from `tpi firmware list`, e.g. v2.8.0
-    /// The version to install, as `firmware list` shows it.
-    ///
-    /// Named `target` inside because `version` collides with the `--version`
-    /// flag clap generates for every subcommand -- a collision clap's debug
-    /// assertion reports by panicking, and a release build resolves by
-    /// undefined argument handling. `firmware install` had never worked in
-    /// any release because of it.
+    /// The version to install, as `tpi firmware list` shows it, e.g. v2.67.0
+    // Named `target` because `version` collides with the `--version` flag clap
+    // generates for every subcommand: a debug build panics on it, a release
+    // build handles the arguments in an undefined way.
     #[arg(value_name = "VERSION")]
     pub target: String,
     /// Which source to take it from. Only needed when more than one offers
@@ -418,6 +420,11 @@ pub struct InstallArgs {
     /// `tpi firmware unstage` to cancel without installing.
     #[arg(long)]
     pub force: bool,
+    /// Let the board install a version that is not newer than the running one:
+    /// an older one, or the same one again. It does not skip the question.
+    /// An image from a `local` source does not need it.
+    #[arg(long)]
+    pub allow_downgrade: bool,
     /// Do not ask for confirmation.
     #[arg(short, long)]
     pub yes: bool,

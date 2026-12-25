@@ -33,7 +33,7 @@ use crate::cli::{
 use crate::fork::{
     self, About, Relation, Source, SourceKind, Sources, SINCE_ADDRESS, SINCE_CONFIG,
     SINCE_FIRMWARE_CATALOGUE, SINCE_FIRMWARE_SLOTS, SINCE_FIRMWARE_UNSTAGE, SINCE_HOSTNAME,
-    SINCE_NTP, SINCE_THERMAL,
+    SINCE_NODE_INFO, SINCE_NTP, SINCE_PORT_LINKS, SINCE_THERMAL,
 };
 use crate::request::Request;
 use crate::sanitize::strip_controls;
@@ -433,7 +433,7 @@ pub async fn install(
         }
     };
 
-    let (pairs, local, summary, staged_version) = if let Some((si, ci)) = resolved {
+    let (mut pairs, local, summary, staged_version) = if let Some((si, ci)) = resolved {
         let source = &catalog.sources[si];
         let candidate = &source.candidates[ci];
 
@@ -478,6 +478,10 @@ pub async fn install(
             args.target.clone(),
         )
     };
+
+    if args.allow_downgrade {
+        permit_downgrade(&mut pairs, local);
+    }
 
     if !args.yes
         && !json
@@ -760,6 +764,128 @@ fn install_request(
         pairs.push(("force", "1".to_string()));
     }
     Ok(pairs)
+}
+
+/// Passes `--allow-downgrade` on to the board. Only `firmware_install` reads
+/// it: an image already on the board goes to the transfer endpoint, which
+/// installs whatever it is given.
+fn permit_downgrade(pairs: &mut Vec<(&'static str, String)>, local: bool) {
+    if !local {
+        pairs.push(("allow_downgrade", "1".to_string()));
+    }
+}
+
+/// `tpi nodes`: what the board has stored about each node.
+pub async fn nodes(request: &Request, client: &Client, json: bool) -> Result<u8> {
+    gate(request, client, "nodes", SINCE_NODE_INFO).await?;
+    let value = fork::get(request, client, &[("type", "node_info")]).await?;
+
+    if json {
+        return printed_json(&value);
+    }
+
+    for line in node_lines(&value)? {
+        println!("{line}");
+    }
+    Ok(0)
+}
+
+/// The answer is a list of four, node 1 first. A name nobody stored is "not
+/// set". There is no power-on time for a node that is off, and none when the
+/// board could not tell, so that one is "not known".
+fn node_lines(value: &serde_json::Value) -> Result<Vec<String>> {
+    use serde_json::Value;
+
+    let nodes = value
+        .as_array()
+        .context("the board did not answer with node information")?;
+    let row = |node: &str, name: &str, module: &str, on: &str| {
+        format!("{node:<5} {name:<20} {module:<20} {on}")
+    };
+
+    let mut lines = vec![row("node", "name", "module", "powered on for")];
+    for (index, node) in nodes.iter().enumerate() {
+        let text = |key: &str| {
+            node.get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map_or_else(|| "not set".to_string(), |s| strip_controls(s).into_owned())
+        };
+        let on = node
+            .get("power_on_time")
+            .and_then(Value::as_u64)
+            .map_or_else(|| "not known".to_string(), format_seconds);
+        lines.push(row(
+            &(index + 1).to_string(),
+            &text("name"),
+            &text("module_name"),
+            &on,
+        ));
+    }
+    Ok(lines)
+}
+
+/// `tpi eth status`: the switch ports as the kernel sees them.
+pub async fn eth_status(request: &Request, client: &Client, json: bool) -> Result<u8> {
+    gate(request, client, "eth status", SINCE_PORT_LINKS).await?;
+    let value = fork::get(request, client, &[("type", "network")]).await?;
+
+    if json {
+        return printed_json(&value);
+    }
+
+    for line in port_lines(&value)? {
+        println!("{line}");
+    }
+    Ok(0)
+}
+
+/// A port with no link has no speed and no duplex, so they are a dash. Where
+/// the board could not read a value, it is "not known".
+fn port_lines(value: &serde_json::Value) -> Result<Vec<String>> {
+    use serde_json::Value;
+
+    let ports = value
+        .get("ports")
+        .and_then(Value::as_array)
+        .context("the board did not answer with its switch ports")?;
+    let row = |port: &str, link: &str, speed: &str, duplex: &str| {
+        format!("{port:<6} {link:<10} {speed:<11} {duplex}")
+    };
+
+    let mut lines = vec![row("port", "link", "speed", "duplex")];
+    for port in ports {
+        let name = port.get("name").and_then(Value::as_str).unwrap_or("?");
+        let name = strip_controls(name);
+        if port.get("present").and_then(Value::as_bool) == Some(false) {
+            lines.push(format!(
+                "{name:<6} not present (the switch driver did not register it)"
+            ));
+            continue;
+        }
+
+        let link = port.get("link").and_then(Value::as_bool);
+        let missing = if link == Some(false) {
+            "-"
+        } else {
+            "not known"
+        };
+        let speed = port
+            .get("speed_mbps")
+            .and_then(Value::as_u64)
+            .map_or_else(|| missing.to_string(), |mbps| format!("{mbps} Mb/s"));
+        let duplex = port
+            .get("duplex")
+            .and_then(Value::as_str)
+            .map_or_else(|| missing.to_string(), |d| strip_controls(d).into_owned());
+        let link = match link {
+            Some(true) => "up",
+            Some(false) => "down",
+            None => "not known",
+        };
+        lines.push(row(&name, link, &speed, &duplex));
+    }
+    Ok(lines)
 }
 
 pub async fn sources(
@@ -1750,6 +1876,7 @@ mod tests {
             source: source.map(str::to_string),
             yes: true,
             force: false,
+            allow_downgrade: false,
         }
     }
 
@@ -3017,6 +3144,111 @@ mod switch_tests {
         .expect_err("that is not a document");
         assert!(format!("{error}").contains("is not a switch document"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod downgrade_tests {
+    use super::*;
+
+    #[test]
+    fn the_permission_goes_only_to_the_endpoint_that_reads_it() {
+        let mut pairs = blind_request("fork", "v2.0.0", false);
+        assert!(!pairs.iter().any(|(k, _)| *k == "allow_downgrade"));
+        permit_downgrade(&mut pairs, false);
+        assert!(pairs.contains(&("allow_downgrade", "1".to_string())));
+
+        let mut local = vec![("type", "firmware".to_string())];
+        permit_downgrade(&mut local, true);
+        assert_eq!(local.len(), 1);
+    }
+
+    #[test]
+    fn the_flag_does_not_stand_for_yes() {
+        let cli =
+            crate::cli::parse_from(["tpi", "firmware", "install", "v2.0.0", "--allow-downgrade"])
+                .unwrap();
+        let Some(crate::cli::Commands::Firmware(firmware)) = cli.command else {
+            panic!("not a firmware command");
+        };
+        let Some(crate::cli::FirmwareCmd::Install(args)) = firmware.cmd else {
+            panic!("not an install");
+        };
+        assert!(args.allow_downgrade);
+        assert!(!args.yes);
+    }
+}
+
+/// The shapes are bmcd's `NodeInfos` and `{"ports": [SwitchPort]}`.
+#[cfg(test)]
+mod node_and_port_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn nodes_are_numbered_and_what_is_absent_is_said() {
+        let answer = json!([
+            { "name": "one\u{1b}[2J", "module_name": "CM4", "power_on_time": 183900, "uart_baud": null },
+            { "name": null, "module_name": null, "power_on_time": null, "uart_baud": null },
+            { "name": "three", "module_name": null, "power_on_time": 0, "uart_baud": 9600 },
+            { "name": null, "module_name": "RK1", "power_on_time": null, "uart_baud": null }
+        ]);
+        let lines = node_lines(&answer).unwrap();
+        let words: Vec<String> = lines
+            .iter()
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        assert_eq!(
+            words,
+            [
+                "node name module powered on for",
+                "1 one[2J CM4 2d 3h",
+                "2 not set not set not known",
+                "3 three not set 0m",
+                "4 not set RK1 not known",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_answer_that_is_not_a_list_of_nodes_is_an_error() {
+        assert!(node_lines(&json!({})).is_err());
+    }
+
+    fn port(name: &str, present: bool, link: serde_json::Value) -> serde_json::Value {
+        json!({
+            "name": name, "kind": "node", "present": present, "link": link,
+            "operstate": null, "speed_mbps": null, "duplex": null,
+            "rx_bytes": null, "tx_bytes": null, "rx_errors": null, "tx_errors": null
+        })
+    }
+
+    #[test]
+    fn a_port_that_is_down_and_a_port_not_read_are_different() {
+        let mut up = port("node1", true, json!(true));
+        up["speed_mbps"] = json!(1000);
+        up["duplex"] = json!("full");
+        let answer = json!({ "ports": [
+            up,
+            port("ge1", true, json!(false)),
+            port("node2", true, json!(null)),
+            port("node3", false, json!(null)),
+        ]});
+        assert_eq!(
+            port_lines(&answer).unwrap(),
+            [
+                "port   link       speed       duplex",
+                "node1  up         1000 Mb/s   full",
+                "ge1    down       -           -",
+                "node2  not known  not known   not known",
+                "node3  not present (the switch driver did not register it)",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_answer_without_ports_is_an_error() {
+        assert!(port_lines(&json!("ok")).is_err());
     }
 }
 

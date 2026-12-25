@@ -19,8 +19,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **`tpi firmware slots`** shows both firmware slots: what runs, what a
   rollback lands on, what is staged for the next boot, and what the last
-  update check said. `--json` prints the board's answer. It needs bmcd 2.9.0
+  update check said. `--json` prints the board's answer. It needs bmcd 2.4.0
   or newer.
+- **`tpi nodes`** shows each node's name, module name and how long it has been
+  powered on. `--json` prints the board's answer. It needs bmcd 2.3.5 or newer.
+- **`tpi eth status`** shows link, speed and duplex of every switch port.
+  `--json` adds the byte and error counters. It needs bmcd 2.4.0 or newer.
+- **`tpi firmware install --allow-downgrade`** lets the board install a version
+  that is not newer than the running one. It still asks before it installs.
 
 ### Fixed
 

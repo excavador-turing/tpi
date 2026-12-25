@@ -156,6 +156,12 @@ impl LegacyHandler {
             Commands::About => {
                 return fork_cmd::about(&self.request, &self.client, self.json).await
             }
+            Commands::Nodes => {
+                return fork_cmd::nodes(&self.request, &self.client, self.json).await
+            }
+            Commands::Eth(args) if args.cmd == EthCmd::Status => {
+                return fork_cmd::eth_status(&self.request, &self.client, self.json).await
+            }
             Commands::Thermal => {
                 return fork_cmd::thermal(&self.request, &self.client, self.json).await
             }
@@ -250,6 +256,7 @@ impl LegacyHandler {
             // arm that would also swallow a genuinely new command.
             Commands::About
             | Commands::Health
+            | Commands::Nodes
             | Commands::Sdcard(_)
             | Commands::Thermal
             | Commands::Hostname(_)
@@ -372,6 +379,9 @@ impl LegacyHandler {
                     .append_pair("type", "network")
                     .append_pair("cmd", "reset");
             }
+            // A read with its own table and version gate, returned from the
+            // first match above.
+            EthCmd::Status => unreachable!("handled by the fork dispatch"),
         }
 
         self.response_printer = Some(result_printer);
