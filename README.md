@@ -79,7 +79,7 @@ name.
 ## SSH keys
 
 These commands manage who may log in as `root` on the BMC over SSH. They need
-the next bmcd release.
+bmcd v2.56.0 or newer on the board.
 
 ```shell
 tpi ssh-key list
