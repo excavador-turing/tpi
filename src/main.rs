@@ -22,6 +22,7 @@ macro_rules! println {
     ($($arg:tt)*) => { print!("{}\n", format_args!($($arg)*)) };
 }
 
+mod acme_cmd;
 mod cache;
 mod cli;
 mod fork;
