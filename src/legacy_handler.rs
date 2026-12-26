@@ -193,7 +193,14 @@ impl LegacyHandler {
                 };
             }
             Commands::Tls(args) => {
-                return fork_cmd::tls_cmd(&self.request, &self.client, &args.cmd, self.json).await
+                return fork_cmd::tls_cmd(
+                    &self.request,
+                    &self.client,
+                    &args.cmd,
+                    self.json,
+                    self.tls_report.as_deref(),
+                )
+                .await
             }
             Commands::SshKey(args) => {
                 return fork_cmd::ssh_key_cmd(&self.request, &self.client, &args.cmd, self.json)
