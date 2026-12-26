@@ -206,6 +206,15 @@ impl LegacyHandler {
                 return fork_cmd::ssh_key_cmd(&self.request, &self.client, &args.cmd, self.json)
                     .await
             }
+            Commands::Syslog(args) => {
+                return fork_cmd::syslog_cmd(
+                    &self.request,
+                    &self.client,
+                    args.cmd.as_ref(),
+                    self.json,
+                )
+                .await
+            }
             Commands::Ntp(args) => {
                 return fork_cmd::ntp_cmd(&self.request, &self.client, args.cmd.as_ref(), self.json)
                     .await
@@ -275,6 +284,7 @@ impl LegacyHandler {
             | Commands::Config(_)
             | Commands::Tls(_)
             | Commands::SshKey(_)
+            | Commands::Syslog(_)
             | Commands::Network(_) => {
                 unreachable!("handled by the fork dispatch above")
             }

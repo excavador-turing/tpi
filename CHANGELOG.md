@@ -15,6 +15,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **`tpi syslog show` and `tpi syslog set`** read and change the collector
+  that receives the BMC's system log. `set --enable` takes `--collector`,
+  and optionally `--collector-port` (514 if omitted) and `--protocol udp|tcp`
+  (`udp` if omitted). `--host` and `--port` already name the board tpi talks
+  to. `set --disable` stops sending and keeps the last host, port and
+  protocol. Traffic to the collector is plaintext. A name typed at a failed
+  login is logged. With UDP, boot lines can be lost. A board whose daemon
+  has no `/api/bmc/syslog` is told that, rather than a raw 404.
+
 ## [v3.4.0] — 2026-12-26
 
 ### Added
