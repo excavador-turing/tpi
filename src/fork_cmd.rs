@@ -28,7 +28,7 @@ use reqwest::{Client, Method};
 use crate::cli::{
     AddressApplyArgs, AddressCmd, ConfigCmd, HostnameArgs, InstallArgs, ListArgs, NtpCmd,
     PasswordArgs, SecondUplinkArg, SourceAddArgs, SourceKindArg, SourcesCmd, SshKeyCmd,
-    SwitchApplyArgs, SwitchCmd, SwitchPresetArg, TlsCmd,
+    SwitchApplyArgs, SwitchCmd, SwitchPresetArg, SyslogCmd, SyslogProtocol, SyslogSetArgs, TlsCmd,
 };
 use crate::fork::{
     self, About, Relation, Source, SourceKind, Sources, SINCE_ADDRESS, SINCE_CONFIG,
@@ -1294,6 +1294,224 @@ pub async fn ntp_cmd(
         }
     }
     Ok(0)
+}
+
+/// The daemon's path for the collector that receives the system log.
+const SYSLOG_PATH: &str = "syslog";
+
+/// Accepted limits of sending the system log to a collector. Stated on
+/// `show` and after `set --enable`, and in the help of both.
+const COLLECTOR_LIMITS: &str = "\
+Traffic to the collector is plaintext, for UDP and TCP. \
+A name typed at a failed login is logged. \
+With UDP, boot lines can be lost.";
+
+const DEFAULT_SYSLOG_PORT: u16 = 514;
+
+/// What `tpi syslog show` prints from the board's document.
+fn syslog_lines(value: &serde_json::Value) -> Result<Vec<String>> {
+    use serde_json::Value;
+    let enable = value
+        .get("enable")
+        .and_then(Value::as_bool)
+        .context("syslog: the board's answer does not say whether the collector is on")?;
+    let host = value.get("host").and_then(Value::as_str).unwrap_or("");
+    let port = value
+        .get("port")
+        .and_then(Value::as_u64)
+        .unwrap_or(u64::from(DEFAULT_SYSLOG_PORT));
+    let protocol = value
+        .get("protocol")
+        .and_then(Value::as_str)
+        .unwrap_or(SyslogProtocol::Udp.as_str());
+
+    let mut out = Vec::new();
+    out.push(if enable {
+        "enabled".to_string()
+    } else {
+        "disabled".to_string()
+    });
+    if host.is_empty() {
+        out.push("no collector host".to_string());
+    } else {
+        out.push(format!("host {host}"));
+    }
+    out.push(format!("port {port}"));
+    out.push(format!("protocol {protocol}"));
+    out.push(String::new());
+    out.push(COLLECTOR_LIMITS.to_string());
+    Ok(out)
+}
+
+fn syslog_document(enable: bool, host: &str, port: u16, protocol: &str) -> serde_json::Value {
+    serde_json::json!({
+        "enable": enable,
+        "host": host,
+        "port": port,
+        "protocol": protocol,
+    })
+}
+
+/// The last host, port and protocol from a GET, so disable can send the
+/// whole document back with `enable` off.
+fn syslog_kept(value: &serde_json::Value) -> (String, u16, String) {
+    use serde_json::Value;
+    let host = value
+        .get("host")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let port = value
+        .get("port")
+        .and_then(Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|p| *p != 0)
+        .unwrap_or(DEFAULT_SYSLOG_PORT);
+    let protocol = value
+        .get("protocol")
+        .and_then(Value::as_str)
+        .unwrap_or(SyslogProtocol::Udp.as_str())
+        .to_string();
+    (host, port, protocol)
+}
+
+/// `tpi syslog show | set` -- the collector that receives the system log.
+///
+/// Path form only: `GET` and `PUT /api/bmc/syslog`. There is no version
+/// gate; a board without the endpoint is named as such by `call_path`.
+pub async fn syslog_cmd(
+    request: &Request,
+    client: &Client,
+    cmd: Option<&SyslogCmd>,
+    json: bool,
+) -> Result<u8> {
+    match cmd {
+        Some(SyslogCmd::Set(args)) => syslog_set(request, client, args, json).await,
+        Some(SyslogCmd::Show) | None => {
+            let value = fork::call_path(
+                request,
+                client,
+                Method::GET,
+                SYSLOG_PATH,
+                None,
+                "syslog show",
+            )
+            .await?;
+            if json {
+                return printed_json(&value);
+            }
+            for line in syslog_lines(&value)? {
+                println!("{line}");
+            }
+            Ok(0)
+        }
+    }
+}
+
+async fn syslog_set(
+    request: &Request,
+    client: &Client,
+    args: &SyslogSetArgs,
+    json: bool,
+) -> Result<u8> {
+    let body = if args.disable {
+        let current = fork::call_path(
+            request,
+            client,
+            Method::GET,
+            SYSLOG_PATH,
+            None,
+            "syslog set",
+        )
+        .await?;
+        let (host, port, protocol) = syslog_kept(&current);
+        syslog_document(false, &host, port, &protocol)
+    } else {
+        let host = args
+            .collector
+            .as_deref()
+            .context("syslog set --enable needs --collector")?;
+        let port = args.collector_port.unwrap_or(DEFAULT_SYSLOG_PORT);
+        let protocol = args.protocol.unwrap_or(SyslogProtocol::Udp).as_str();
+        syslog_document(true, host, port, protocol)
+    };
+
+    let value = fork::call_path(
+        request,
+        client,
+        Method::PUT,
+        SYSLOG_PATH,
+        Some(&body),
+        "syslog set",
+    )
+    .await?;
+    if json {
+        return printed_json(&value);
+    }
+
+    if args.disable {
+        println!("the collector is off; the last host, port and protocol stay");
+        return Ok(0);
+    }
+
+    let host = args.collector.as_deref().unwrap_or("");
+    let port = args.collector_port.unwrap_or(DEFAULT_SYSLOG_PORT);
+    let protocol = args.protocol.unwrap_or(SyslogProtocol::Udp).as_str();
+    println!("sending the system log to {host} port {port} over {protocol}");
+    println!();
+    println!("{COLLECTOR_LIMITS}");
+    Ok(0)
+}
+
+#[cfg(test)]
+mod syslog_tests {
+    use super::{syslog_kept, syslog_lines, COLLECTOR_LIMITS};
+    use serde_json::json;
+
+    #[test]
+    fn show_names_the_collector_and_the_limits() {
+        let lines = syslog_lines(&json!({
+            "enable": true,
+            "host": "logs.example",
+            "port": 1514,
+            "protocol": "tcp"
+        }))
+        .unwrap();
+        assert_eq!(lines[0], "enabled");
+        assert_eq!(lines[1], "host logs.example");
+        assert_eq!(lines[2], "port 1514");
+        assert_eq!(lines[3], "protocol tcp");
+        assert_eq!(lines[5], COLLECTOR_LIMITS);
+        assert!(COLLECTOR_LIMITS.contains("plaintext"));
+        assert!(COLLECTOR_LIMITS.contains("typed"));
+        assert!(COLLECTOR_LIMITS.contains("boot lines"));
+    }
+
+    #[test]
+    fn a_disabled_collector_still_shows_the_last_host() {
+        let lines = syslog_lines(&json!({
+            "enable": false,
+            "host": "logs.example",
+            "port": 514,
+            "protocol": "udp"
+        }))
+        .unwrap();
+        assert_eq!(lines[0], "disabled");
+        assert_eq!(lines[1], "host logs.example");
+    }
+
+    #[test]
+    fn disable_keeps_what_the_board_already_had() {
+        let (host, port, protocol) = syslog_kept(&json!({
+            "enable": true,
+            "host": "logs.example",
+            "port": 1514,
+            "protocol": "tcp"
+        }));
+        assert_eq!(host, "logs.example");
+        assert_eq!(port, 1514);
+        assert_eq!(protocol, "tcp");
+    }
 }
 
 fn address_apply_body(args: &AddressApplyArgs) -> Result<serde_json::Value> {
