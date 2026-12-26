@@ -23,8 +23,8 @@ use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
-use reqwest::{Client, Method};
+use anyhow::{anyhow, bail, Context, Result};
+use reqwest::{Client, Method, StatusCode};
 use serde_json::{json, Value};
 use tokio::time::{sleep, timeout, Instant};
 
@@ -115,6 +115,10 @@ fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(Value::as_str)
 }
 
+fn flag(value: &Value, key: &str) -> bool {
+    value.get(key).and_then(Value::as_bool) == Some(true)
+}
+
 /// What `show` prints.
 fn state_lines(view: &Value) -> Result<Vec<String>> {
     let enabled = view
@@ -141,11 +145,16 @@ fn state_lines(view: &Value) -> Result<Vec<String>> {
     } else {
         names.join(", ")
     };
-    let waiting = view.get("waiting_for_clock").and_then(Value::as_bool) == Some(true);
-    let next = match text(view, "next_attempt") {
-        Some(time) => time,
-        None if waiting => "waiting for the board's clock to be synchronised",
-        None => "-",
+    let next = if flag(view, "running") {
+        "an attempt is under way"
+    } else {
+        match text(view, "next_attempt") {
+            Some(time) => time,
+            None if flag(view, "waiting_for_clock") => {
+                "waiting for the board's clock to be synchronised"
+            }
+            None => "-",
+        }
     };
 
     out.push(line(
@@ -173,14 +182,12 @@ fn state_lines(view: &Value) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// What the board was like before the change, to tell the result of this
-/// attempt from an older one.
-struct Baseline {
-    /// For `set`, the answer to the PUT, which has no error left from before.
-    /// For `renew`, the state before it was asked.
-    view: Value,
-    fingerprint: Value,
-    renewal: bool,
+/// The number the board gave to a PUT or a renew, to wait for.
+fn requested(answer: &Value, what: &str) -> Result<u64> {
+    answer
+        .get("requested")
+        .and_then(Value::as_u64)
+        .with_context(|| format!("{what}: the board's answer does not say what to wait for"))
 }
 
 #[derive(Debug, PartialEq)]
@@ -190,48 +197,24 @@ enum Outcome {
     Pending,
 }
 
-/// Whether the board has planned what comes next, which it does when an
-/// attempt is over.
-fn planned(view: &Value) -> bool {
-    text(view, "next_attempt").is_some()
-}
-
-fn outcome(base: &Baseline, view: &Value, certificate: Option<&Value>) -> Outcome {
-    if view.get("enabled").and_then(Value::as_bool) != Some(true) {
-        return Outcome::Failed("ACME was switched off while waiting".to_string());
-    }
-    let changed = |key: &str| view.get(key) != base.view.get(key);
-    if let Some(error) = text(view, "last_error") {
-        // `renew` leaves the error of an earlier attempt in place until this
-        // one is over, and this one may fail with the same words.
-        let new =
-            !base.renewal || changed("last_error") || (planned(view) && changed("last_attempt"));
-        return if new {
-            Outcome::Failed(error.to_string())
-        } else {
-            Outcome::Pending
-        };
-    }
-    let Some(certificate) = certificate else {
-        return Outcome::Pending;
-    };
-    if !planned(view) {
-        return Outcome::Pending;
-    }
-    // The times have whole seconds, so the certificate is looked at too.
-    let new_certificate = certificate.get("fingerprint") != Some(&base.fingerprint);
-    if changed("last_success") || new_certificate {
-        Outcome::Issued
-    } else if text(&base.view, "last_attempt").is_some() && text(view, "last_attempt").is_none() {
-        // The daemon keeps the last attempt until it restarts, and it does
-        // not keep a request for one over a restart.
+/// What became of request `number`, as the state tells it.
+fn outcome(number: u64, view: &Value) -> Outcome {
+    let count = |key: &str| view.get(key).and_then(Value::as_u64).unwrap_or(0);
+    if !flag(view, "enabled") {
+        Outcome::Failed("ACME was switched off while waiting".to_string())
+    } else if count("requested") < number {
+        // The counts start again with the daemon, which forgets the request.
         Outcome::Failed(
-            "the board's daemon restarted and has not tried since; `tpi tls acme renew --wait` \
-             asks again"
+            "the board's daemon restarted while tpi waited; `tpi tls acme renew --wait` asks again"
                 .to_string(),
         )
-    } else {
+    } else if count("finished") < number {
         Outcome::Pending
+    } else {
+        match text(view, "last_error") {
+            Some(error) => Outcome::Failed(error.to_string()),
+            None => Outcome::Issued,
+        }
     }
 }
 
@@ -239,35 +222,14 @@ fn outcome(base: &Baseline, view: &Value, certificate: Option<&Value>) -> Outcom
 fn gave_up(seconds: u64, view: &Value, unreached: Option<&str>) -> String {
     let why = if let Some(error) = unreached {
         format!("The board could not be reached: {error}")
-    } else if view.get("waiting_for_clock").and_then(Value::as_bool) == Some(true) {
+    } else if flag(view, "waiting_for_clock") {
         "The board is waiting for its clock to be synchronised.".to_string()
-    } else if let Some(error) = text(view, "last_error") {
-        format!("The last error: {error}")
     } else {
         "The attempt has not finished.".to_string()
     };
     format!(
         "no result within {seconds} s. {why}\nACME stays on; `tpi tls acme show` tells how it goes."
     )
-}
-
-/// The board's refusals name what to send to its API. Say what that is here.
-pub fn in_tpi_words(error: anyhow::Error) -> anyhow::Error {
-    let Some(refusal) = error.downcast_ref::<fork::Refusal>() else {
-        return error;
-    };
-    if refusal.status != reqwest::StatusCode::CONFLICT {
-        return error;
-    }
-    let message = refusal.message();
-    let words = if message.contains("replace_installed") {
-        "`--replace-installed`"
-    } else if message.contains("switch it off first") {
-        "`tpi tls acme off`"
-    } else {
-        return error;
-    };
-    anyhow::anyhow!("{message}\nWith tpi: {words}.")
 }
 
 async fn call(
@@ -281,23 +243,72 @@ async fn call(
     fork::call_path(request, client, method, path, body, what).await
 }
 
-async fn fingerprint(request: &Request, client: &Client, what: &str) -> Result<Value> {
-    let certificate = call(request, client, Method::GET, CERTIFICATE_PATH, None, what).await?;
-    Ok(certificate
-        .get("fingerprint")
-        .cloned()
-        .unwrap_or(Value::Null))
+/// The board's refusals name what to send to its API. This adds the word for
+/// it here.
+fn add_hint(error: anyhow::Error, option: &str) -> anyhow::Error {
+    anyhow!("{error}\nWith tpi: `{option}`.")
 }
 
-/// The state, and the certificate when the state may be that of a success.
-async fn look(request: &Request, client: &Client, what: &str) -> Result<(Value, Option<Value>)> {
+fn is_conflict(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<fork::Refusal>()
+        .is_some_and(|refusal| refusal.status == StatusCode::CONFLICT)
+}
+
+/// For a refused `tls install` or `tls reset`. The board's state, not its
+/// words, says whether ACME is why.
+pub async fn hint_acme_off(
+    request: &Request,
+    client: &Client,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    if !is_conflict(&error) {
+        return error;
+    }
+    match call(request, client, Method::GET, PATH, None, "tls").await {
+        Ok(view) if flag(&view, "enabled") => add_hint(error, "tpi tls acme off"),
+        _ => error,
+    }
+}
+
+/// For a refused `set` without `--replace-installed`.
+async fn hint_replace(request: &Request, client: &Client, error: anyhow::Error) -> anyhow::Error {
+    if !is_conflict(&error) {
+        return error;
+    }
+    match call(request, client, Method::GET, CERTIFICATE_PATH, None, "tls").await {
+        Ok(certificate) if text(&certificate, "source") == Some("installed") => {
+            add_hint(error, "--replace-installed")
+        }
+        _ => error,
+    }
+}
+
+/// The state once request `number` has succeeded, with the certificate the
+/// board serves then. `None` while it has not finished.
+async fn look(
+    request: &Request,
+    client: &Client,
+    number: u64,
+    seen: &mut Value,
+    what: &str,
+) -> Result<Option<(Value, Value)>> {
     let view = call(request, client, Method::GET, PATH, None, what).await?;
-    let certificate = if planned(&view) && text(&view, "last_error").is_none() {
-        Some(call(request, client, Method::GET, CERTIFICATE_PATH, None, what).await?)
-    } else {
-        None
-    };
-    Ok((view, certificate))
+    match outcome(number, &view) {
+        Outcome::Issued => {
+            let certificate =
+                call(request, client, Method::GET, CERTIFICATE_PATH, None, what).await?;
+            Ok(Some((view, certificate)))
+        }
+        Outcome::Failed(error) => bail!(
+            "{what}: the board could not get a certificate: {error}\n\
+             `tpi tls acme show` tells the state."
+        ),
+        Outcome::Pending => {
+            *seen = view;
+            Ok(None)
+        }
+    }
 }
 
 /// A request that got no answer, as opposed to one the board refused. The
@@ -308,39 +319,29 @@ fn unanswered(error: &anyhow::Error) -> bool {
         .any(|cause| cause.downcast_ref::<reqwest::Error>().is_some())
 }
 
-/// Look until the attempt has a result. Returns the state and the new
-/// certificate.
+/// Look until the request that `answer` accepted has a result. Returns the
+/// state and the new certificate.
 async fn wait_for_certificate(
     request: &Request,
     client: &Client,
     report: Option<&Report>,
-    base: &Baseline,
+    answer: Value,
     seconds: u64,
     what: &str,
 ) -> Result<(Value, Value)> {
+    let number = requested(&answer, what)?;
     let deadline = Instant::now() + Duration::from_secs(seconds);
-    let mut seen = base.view.clone();
+    let mut seen = answer;
     let mut unreached = None;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             break;
         }
-        match timeout(left, look(request, client, what)).await {
+        match timeout(left, look(request, client, number, &mut seen, what)).await {
             Err(_) => break,
-            Ok(Ok((view, certificate))) => {
-                unreached = None;
-                match outcome(base, &view, certificate.as_ref()) {
-                    Outcome::Issued => {
-                        return Ok((view, certificate.unwrap_or(Value::Null)));
-                    }
-                    Outcome::Failed(error) => bail!(
-                        "{what}: the board could not get a certificate: {error}\n\
-                         `tpi tls acme show` tells the state."
-                    ),
-                    Outcome::Pending => seen = view,
-                }
-            }
+            Ok(Ok(Some(result))) => return Ok(result),
+            Ok(Ok(None)) => unreached = None,
             // A certificate this run does not accept is not a passing fault,
             // and no check is relaxed to get past it.
             Ok(Err(error)) if report.is_some_and(Report::refused) => {
@@ -415,14 +416,13 @@ pub async fn acme_cmd(
             // A read first: a board without ACME is found before the EAB key
             // is sent to it.
             call(request, client, Method::GET, PATH, None, what).await?;
-            let before = if args.wait.wait {
-                fingerprint(request, client, what).await?
-            } else {
-                Value::Null
+            let answer = match call(request, client, Method::PUT, PATH, Some(&body), what).await {
+                Ok(answer) => answer,
+                Err(error) if !args.replace_installed => {
+                    return Err(hint_replace(request, client, error).await)
+                }
+                Err(error) => return Err(error),
             };
-            let answer = call(request, client, Method::PUT, PATH, Some(&body), what)
-                .await
-                .map_err(in_tpi_words)?;
             if !args.wait.wait {
                 return done(
                     &answer,
@@ -431,39 +431,25 @@ pub async fn acme_cmd(
                     json,
                 );
             }
-            let base = Baseline {
-                view: answer,
-                fingerprint: before,
-                renewal: false,
-            };
             let (view, certificate) =
-                wait_for_certificate(request, client, report, &base, args.wait.timeout, what)
+                wait_for_certificate(request, client, report, answer, args.wait.timeout, what)
                     .await?;
             issued(view, certificate, json)
         }
 
         AcmeCmd::Renew(args) => {
             let what = "tls acme renew";
-            let base = if args.wait {
-                Some(Baseline {
-                    view: call(request, client, Method::GET, PATH, None, what).await?,
-                    fingerprint: fingerprint(request, client, what).await?,
-                    renewal: true,
-                })
-            } else {
-                None
-            };
             let answer = call(request, client, Method::POST, RENEW_PATH, None, what).await?;
-            let Some(base) = base else {
+            if !args.wait {
                 return done(
                     &answer,
                     "the board was asked for a new certificate.\n\
                      `tpi tls acme show` tells how it went.",
                     json,
                 );
-            };
+            }
             let (view, certificate) =
-                wait_for_certificate(request, client, report, &base, args.timeout, what).await?;
+                wait_for_certificate(request, client, report, answer, args.timeout, what).await?;
             issued(view, certificate, json)
         }
 
@@ -483,102 +469,53 @@ pub async fn acme_cmd(
 mod tests {
     use super::*;
 
-    fn view(last_success: Value, last_error: Value, next_attempt: Value) -> Value {
+    fn view(requested: u64, finished: u64, last_error: Value) -> Value {
         json!({
             "enabled": true,
             "directory_url": "https://ca.example/acme/directory",
             "ca_bundle": "PEM",
             "names": ["bmc.example"],
             "eab_key_id": null,
-            "last_success": last_success,
+            "last_success": null,
             "last_attempt": "2026-01-01T10:00:00Z",
             "last_error": last_error,
-            "next_attempt": next_attempt,
+            "next_attempt": null,
             "waiting_for_clock": false,
+            "requested": requested,
+            "finished": finished,
+            "running": false,
         })
     }
 
-    fn base(view: Value, renewal: bool) -> Baseline {
-        Baseline {
-            view,
-            fingerprint: json!("AA"),
-            renewal,
-        }
-    }
-
-    const NEXT: &str = "2026-02-01T00:00:00Z";
-
     #[test]
-    fn a_success_needs_a_finished_attempt_and_something_new() {
-        let set = base(view(Value::Null, Value::Null, Value::Null), false);
-        let new = json!({ "fingerprint": "BB" });
-        let old = json!({ "fingerprint": "AA" });
-        let success = view(json!("2026-01-01T10:00:01Z"), Value::Null, json!(NEXT));
-        assert_eq!(outcome(&set, &success, Some(&new)), Outcome::Issued);
-
-        let running = view(Value::Null, Value::Null, Value::Null);
-        assert_eq!(outcome(&set, &running, Some(&new)), Outcome::Pending);
-        // A next attempt left over from before the change.
-        let stale = view(Value::Null, Value::Null, json!(NEXT));
-        assert_eq!(outcome(&set, &stale, Some(&old)), Outcome::Pending);
-        // Two successes within one second.
-        assert_eq!(outcome(&set, &stale, Some(&new)), Outcome::Issued);
-    }
-
-    #[test]
-    fn an_old_error_is_not_the_result_of_a_renewal() {
-        let before = view(Value::Null, json!("no route"), json!(NEXT));
-        let renew = base(before.clone(), true);
-        assert_eq!(outcome(&renew, &before, None), Outcome::Pending);
-
-        let mut again = before.clone();
-        again["last_attempt"] = json!("2026-01-01T10:05:00Z");
+    fn a_request_is_over_when_finished_reaches_its_number() {
+        // The error of an earlier attempt is not the result of this one.
+        assert_eq!(outcome(2, &view(2, 1, json!("old"))), Outcome::Pending);
+        assert_eq!(outcome(2, &view(2, 2, Value::Null)), Outcome::Issued);
+        assert_eq!(outcome(2, &view(3, 3, Value::Null)), Outcome::Issued);
         assert_eq!(
-            outcome(&renew, &again, None),
-            Outcome::Failed("no route".to_string())
-        );
-        let mut running = again.clone();
-        running["next_attempt"] = Value::Null;
-        assert_eq!(outcome(&renew, &running, None), Outcome::Pending);
-
-        let other = view(Value::Null, json!("refused"), Value::Null);
-        assert_eq!(
-            outcome(&renew, &other, None),
+            outcome(2, &view(2, 2, json!("refused"))),
             Outcome::Failed("refused".to_string())
         );
-        // After `set` the board has no old error, so any one is the result.
-        let set = base(view(Value::Null, Value::Null, Value::Null), false);
-        assert_eq!(
-            outcome(&set, &before, None),
-            Outcome::Failed("no route".to_string())
-        );
     }
 
     #[test]
-    fn a_restart_that_forgot_the_request_ends_the_wait() {
-        let renew = base(view(Value::Null, Value::Null, json!(NEXT)), true);
-        let mut restarted = view(Value::Null, Value::Null, json!(NEXT));
-        restarted["last_attempt"] = Value::Null;
-        let old = json!({ "fingerprint": "AA" });
+    fn a_restart_or_off_ends_the_wait() {
         assert!(matches!(
-            outcome(&renew, &restarted, Some(&old)),
+            outcome(2, &view(0, 0, Value::Null)),
             Outcome::Failed(why) if why.contains("restarted")
         ));
-        // It got the certificate before it went away.
-        let new = json!({ "fingerprint": "BB" });
-        assert_eq!(outcome(&renew, &restarted, Some(&new)), Outcome::Issued);
-    }
-
-    #[test]
-    fn switched_off_meanwhile_is_a_failure() {
-        let set = base(view(Value::Null, Value::Null, Value::Null), false);
-        let off = json!({ "enabled": false });
-        assert!(matches!(outcome(&set, &off, None), Outcome::Failed(_)));
+        let mut off = view(3, 3, Value::Null);
+        off["enabled"] = json!(false);
+        assert!(matches!(
+            outcome(2, &off),
+            Outcome::Failed(why) if why.contains("switched off")
+        ));
     }
 
     #[test]
     fn giving_up_names_the_reason() {
-        let mut state = view(Value::Null, Value::Null, Value::Null);
+        let mut state = view(1, 0, Value::Null);
         assert!(gave_up(5, &state, None).contains("has not finished"));
         state["waiting_for_clock"] = json!(true);
         assert!(gave_up(5, &state, None).contains("waiting for its clock"));
@@ -586,11 +523,11 @@ mod tests {
     }
 
     #[test]
-    fn show_says_off_on_and_why_nothing_happens() {
+    fn show_says_off_on_and_what_is_going_on() {
         let off = json!({ "enabled": false, "last_error": null });
         assert_eq!(state_lines(&off).unwrap(), ["acme          off"]);
 
-        let mut waiting = view(Value::Null, Value::Null, Value::Null);
+        let mut waiting = view(1, 0, Value::Null);
         waiting["waiting_for_clock"] = json!(true);
         waiting["names"] = json!([]);
         let lines = state_lines(&waiting).unwrap().join("\n");
@@ -602,6 +539,12 @@ mod tests {
         ] {
             assert!(lines.contains(expected), "{lines}");
         }
+        waiting["running"] = json!(true);
+        let lines = state_lines(&waiting).unwrap().join("\n");
+        assert!(
+            lines.contains("next attempt  an attempt is under way"),
+            "{lines}"
+        );
         assert!(state_lines(&json!({})).is_err());
     }
 

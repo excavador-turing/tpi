@@ -2158,7 +2158,7 @@ pub async fn tls_cmd(
             )?;
 
             let body = serde_json::json!({ "certificate": cert, "private_key": key });
-            fork::call_path(
+            let answer = fork::call_path(
                 request,
                 client,
                 Method::PUT,
@@ -2166,13 +2166,25 @@ pub async fn tls_cmd(
                 Some(&body),
                 "tls install",
             )
-            .await
-            .map_err(crate::acme_cmd::in_tpi_words)?
+            .await;
+            match answer {
+                Ok(answer) => answer,
+                Err(error) => {
+                    return Err(crate::acme_cmd::hint_acme_off(request, client, error).await)
+                }
+            }
         }
 
-        TlsCmd::Reset => fork::call_path(request, client, Method::DELETE, PATH, None, "tls reset")
-            .await
-            .map_err(crate::acme_cmd::in_tpi_words)?,
+        TlsCmd::Reset => {
+            let answer =
+                fork::call_path(request, client, Method::DELETE, PATH, None, "tls reset").await;
+            match answer {
+                Ok(answer) => answer,
+                Err(error) => {
+                    return Err(crate::acme_cmd::hint_acme_off(request, client, error).await)
+                }
+            }
+        }
     };
 
     if json {

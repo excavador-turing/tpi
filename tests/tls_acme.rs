@@ -138,44 +138,37 @@ const CA: &str = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n
 const URL: &str = "https://ca.example/acme/directory";
 const SECRET: &str = "c2VjcmV0LWVhYi1rZXk";
 
-fn state(last_success: Value, last_error: Value, next_attempt: Value) -> String {
+/// The state after one request, which is over when `finished` is 1.
+fn state(finished: u64, last_error: Value) -> String {
     json!({
         "enabled": true, "directory_url": URL, "ca_bundle": CA, "names": ["bmc.example"],
-        "eab_key_id": "key-1", "last_success": last_success,
+        "eab_key_id": "key-1", "last_success": null,
         "last_attempt": "2026-01-01T10:00:00Z", "last_error": last_error,
-        "next_attempt": next_attempt, "waiting_for_clock": false,
+        "next_attempt": "2026-01-01T10:01:00Z", "waiting_for_clock": false,
+        "requested": 1, "finished": finished, "running": finished == 0,
     })
     .to_string()
 }
 
 fn pending() -> String {
-    state(Value::Null, Value::Null, Value::Null)
+    state(0, Value::Null)
 }
 
 fn succeeded() -> String {
-    state(
-        json!("2026-01-01T10:00:01Z"),
-        Value::Null,
-        json!("2026-02-01T00:00:00Z"),
-    )
+    state(1, Value::Null)
 }
 
 fn failed(error: &str) -> String {
-    state(Value::Null, json!(error), json!("2026-01-01T10:01:00Z"))
+    state(1, json!(error))
 }
 
-fn certificate(fingerprint: &str) -> String {
-    json!({ "fingerprint": fingerprint, "not_after": "Mar  1 00:00:00 2026 GMT" }).to_string()
-}
+const CERTIFICATE: &str = r#"{"not_after":"Mar  1 00:00:00 2026 GMT"}"#;
 
-/// A board whose attempt ends after one look, with `end`. The certificate is
-/// new from then on.
+/// A board whose attempt ends after one look, with `end`.
 fn attempting(end: String) -> impl Fn(&str, &str, usize) -> Answer + Send + 'static {
     move |method, path, n| match (method, path) {
-        ("GET", "tls/certificate") => {
-            Some(("200 OK", certificate(if n == 1 { "AA" } else { "BB" })))
-        }
-        ("GET", "tls/acme") if n <= 2 => Some(("200 OK", pending())),
+        ("GET", "tls/certificate") => Some(("200 OK", CERTIFICATE.to_string())),
+        ("GET", "tls/acme") if n <= 1 => Some(("200 OK", pending())),
         ("GET", "tls/acme") => Some(("200 OK", end.clone())),
         ("PUT", "tls/acme") => Some(("202 Accepted", pending())),
         ("POST", "tls/acme/renew") => Some(("202 Accepted", pending())),
@@ -347,8 +340,11 @@ fn waiting_prints_the_end_date_or_the_error() {
     let (port, _) = board(attempting(succeeded()));
     let run = tpi(&dir, port, &set_args(&ca, &["--wait", "--json"]), "");
     let value: Value = serde_json::from_str(&run.stdout).unwrap();
-    assert_eq!(value["certificate"]["fingerprint"], "BB");
-    assert_eq!(value["last_error"], Value::Null);
+    assert_eq!(
+        value["certificate"]["not_after"],
+        "Mar  1 00:00:00 2026 GMT"
+    );
+    assert_eq!(value["finished"], 1);
 }
 
 #[test]
