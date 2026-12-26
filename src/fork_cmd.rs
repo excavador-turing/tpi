@@ -37,6 +37,7 @@ use crate::fork::{
 };
 use crate::request::Request;
 use crate::sanitize::strip_controls;
+use crate::tls_verify;
 
 /// `tpi firmware check` exits with this when an upgrade exists, so
 /// `tpi firmware check || notify-me` works from cron without parsing text.
@@ -2115,16 +2116,26 @@ fn check_pem_shapes(cert: &str, key: &str, cert_path: &str, key_path: &str) -> R
     Ok(())
 }
 
-/// `tpi tls show | install | reset` -- the certificate the board serves.
+/// `tpi tls show | install | reset | acme` -- the certificate the board serves.
 ///
 /// These are the one family of commands that do not go through the legacy
 /// dispatcher, and that is the daemon's decision rather than a preference:
 /// it writes every mutating legacy query to the audit log in full, so a
 /// private key in one would be recorded in clear on the board.
-pub async fn tls_cmd(request: &Request, client: &Client, cmd: &TlsCmd, json: bool) -> Result<u8> {
+pub async fn tls_cmd(
+    request: &Request,
+    client: &Client,
+    cmd: &TlsCmd,
+    json: bool,
+    report: Option<&tls_verify::Report>,
+) -> Result<u8> {
     const PATH: &str = "tls/certificate";
 
     let value = match cmd {
+        TlsCmd::Acme(args) => {
+            return crate::acme_cmd::acme_cmd(request, client, &args.cmd, json, report).await
+        }
+
         TlsCmd::Show => {
             fork::call_path(request, client, Method::GET, PATH, None, "tls show").await?
         }
@@ -2155,12 +2166,13 @@ pub async fn tls_cmd(request: &Request, client: &Client, cmd: &TlsCmd, json: boo
                 Some(&body),
                 "tls install",
             )
-            .await?
+            .await
+            .map_err(crate::acme_cmd::in_tpi_words)?
         }
 
-        TlsCmd::Reset => {
-            fork::call_path(request, client, Method::DELETE, PATH, None, "tls reset").await?
-        }
+        TlsCmd::Reset => fork::call_path(request, client, Method::DELETE, PATH, None, "tls reset")
+            .await
+            .map_err(crate::acme_cmd::in_tpi_words)?,
     };
 
     if json {
@@ -2191,6 +2203,10 @@ pub async fn tls_cmd(request: &Request, client: &Client, cmd: &TlsCmd, json: boo
         ),
         Some("installed") => println!(
             "{:<12} installed; the board will not renew it for you",
+            "source"
+        ),
+        Some("acme") => println!(
+            "{:<12} from your CA by ACME; `tpi tls acme show` tells about renewal",
             "source"
         ),
         Some(other) => println!("{:<12} {other}", "source"),

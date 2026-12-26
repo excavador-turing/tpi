@@ -258,6 +258,11 @@ impl Report {
         self.failure.lock().ok().and_then(|slot| *slot)
     }
 
+    /// Whether a certificate was refused in this run.
+    pub(crate) fn refused(&self) -> bool {
+        self.failure().is_some()
+    }
+
     /// The recorded refusal in place of the transport error, if there is one.
     pub(crate) fn explain(&self, error: anyhow::Error) -> anyhow::Error {
         match self.failure() {

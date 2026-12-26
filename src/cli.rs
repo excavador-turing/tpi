@@ -740,6 +740,90 @@ pub enum TlsCmd {
     /// The board is never left without a certificate. Refused when it is
     /// already serving its own.
     Reset,
+
+    /// Let the board get its certificate from your own CA and renew it by
+    /// itself (ACME).
+    #[command(arg_required_else_help = true)]
+    Acme(AcmeArgs),
+}
+
+#[derive(Args, Clone)]
+pub struct AcmeArgs {
+    #[command(subcommand)]
+    pub cmd: AcmeCmd,
+}
+
+#[derive(Subcommand, Clone)]
+pub enum AcmeCmd {
+    /// On or off, the settings, and how the last attempt went
+    Show,
+
+    /// Turn ACME on, or change its settings.
+    ///
+    /// The settings are replaced as a whole, so give `--directory`, `--ca` and
+    /// every `--name` again when you change one of them. Only the EAB key is
+    /// kept when it is not mentioned, as long as the directory is the same.
+    ///
+    /// The CA checks the names over port 80, so it must reach the board there.
+    #[command(arg_required_else_help = true)]
+    Set(AcmeSetArgs),
+
+    /// Ask the CA for a new certificate now
+    Renew(AcmeWaitArgs),
+
+    /// Turn ACME off. The certificate in use stays.
+    Off,
+}
+
+#[derive(Args, Clone)]
+pub struct AcmeSetArgs {
+    /// The https address of the CA's ACME directory
+    #[arg(long, value_name = "URL")]
+    pub directory: String,
+
+    /// The CA's root certificate, PEM. Nothing else is trusted when the board
+    /// talks to the CA.
+    #[arg(long, value_name = "FILE")]
+    pub ca: PathBuf,
+
+    /// A DNS name or an IP address for the certificate; repeat for more. With
+    /// none, the board asks for its host name.
+    #[arg(long = "name", value_name = "NAME")]
+    pub names: Vec<String>,
+
+    /// The key id of an External Account Binding, if your CA asks for one
+    #[arg(long, value_name = "ID", requires = "eab_key_file")]
+    pub eab_key_id: Option<String>,
+
+    /// A file that holds the EAB key, as the CA prints it, or `-` for stdin.
+    /// The file must be private to you (chmod 600). There is no option that
+    /// takes the key itself.
+    #[arg(long, value_name = "FILE", requires = "eab_key_id")]
+    pub eab_key_file: Option<PathBuf>,
+
+    /// Remove the EAB key that the board has stored
+    #[arg(long, conflicts_with_all = ["eab_key_id", "eab_key_file"])]
+    pub no_eab: bool,
+
+    /// Let ACME replace a certificate that you installed
+    #[arg(long)]
+    pub replace_installed: bool,
+
+    #[command(flatten)]
+    pub wait: AcmeWaitArgs,
+}
+
+#[derive(Args, Clone)]
+pub struct AcmeWaitArgs {
+    /// Wait for the CA's answer. Prints the new certificate's end date, or why
+    /// there is none, and then exits 1.
+    #[arg(long)]
+    pub wait: bool,
+
+    /// How long `--wait` waits
+    #[arg(long, value_name = "SECONDS", requires = "wait", default_value_t = 300,
+        value_parser = clap::value_parser!(u64).range(1..=86400))]
+    pub timeout: u64,
 }
 
 #[derive(Args, Clone)]
@@ -945,7 +1029,7 @@ pub fn resolve_password(args: &Cli) -> Result<Option<String>> {
         return Ok(Some(one_trailing_newline(text)));
     }
     if let Some(path) = &args.password_file {
-        return Ok(Some(read_password_file(path)?));
+        return Ok(Some(read_secret_file(path, "password file")?));
     }
     if args.password.is_some() {
         eprintln!(
@@ -968,7 +1052,9 @@ fn one_trailing_newline(mut text: String) -> String {
     text
 }
 
-fn read_password_file(path: &Path) -> Result<String> {
+/// A file that holds one secret, private to its owner. `what` names it in a
+/// refusal.
+pub(crate) fn read_secret_file(path: &Path, what: &str) -> Result<String> {
     let mut file =
         std::fs::File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
     let meta = file
@@ -986,7 +1072,7 @@ fn read_password_file(path: &Path) -> Result<String> {
         if mode & 0o066 != 0 {
             bail!(
                 "{} is readable or writable by the group or by other users (mode {:o}); a \
-                 password file must be private to its owner: chmod 600",
+                 {what} must be private to its owner: chmod 600",
                 path.display(),
                 mode & 0o777
             );
@@ -1004,7 +1090,11 @@ fn read_password_file(path: &Path) -> Result<String> {
 
 #[cfg(test)]
 mod password_source {
-    use super::{read_password_file, Cli};
+    use super::{read_secret_file, Cli};
+
+    fn read_password_file(path: &std::path::Path) -> anyhow::Result<String> {
+        read_secret_file(path, "password file")
+    }
     use clap::{CommandFactory, Parser};
 
     fn scratch() -> std::path::PathBuf {

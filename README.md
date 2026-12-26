@@ -76,6 +76,36 @@ anyone else can read or write is refused. `--password`, `--password-file` and
 when one of the other two is given. Without `--user`, tpi asks for the user
 name.
 
+## Certificates from your own CA (ACME)
+
+The board can get its HTTPS certificate from a certificate authority of your
+own that speaks ACME (step-ca and OpenBao do, for example) and renew it by
+itself. These commands need a bmcd newer than v2.56.0 on the board.
+
+```shell
+tpi tls acme show
+tpi tls acme set --directory https://ca.example/acme/acme/directory \
+  --ca root_ca.pem --name bmc.example --wait
+tpi tls acme renew --wait
+tpi tls acme off                       # the certificate in use stays
+```
+
+- The CA checks the names over port 80, so it must reach the board there.
+- `set` replaces the settings as a whole: give `--directory`, `--ca` and every
+  `--name` again to change one of them. With no `--name` the board asks for its
+  host name.
+- If your CA wants External Account Binding, add `--eab-key-id ID` and
+  `--eab-key-file FILE` (`chmod 600`, or `-` for stdin). No option takes the key
+  itself. Without these options a stored key is kept for the same directory;
+  `--no-eab` removes it.
+- A certificate you installed is replaced only with `--replace-installed`.
+- `--wait` exits 0 with the new certificate's end date, or 1 with the reason,
+  after at most `--timeout` seconds (300). ACME stays on either way.
+- The board keeps its key, so a pin that tpi remembered stays valid. `--pin`
+  and `TPI_PIN` name one certificate, so after a renewal leave them out.
+- tpi does not read your CA's root. It accepts the new certificate through the
+  pin: the one it remembered, or `--pin` the first time, as for any board.
+
 ## SSH keys
 
 These commands manage who may log in as `root` on the BMC over SSH. They need
