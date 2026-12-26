@@ -22,8 +22,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   itself. `set` takes the CA's directory address, its root certificate from a
   file and the names to ask for; an EAB key is read from a file or from stdin,
   never from an argument. With `--wait`, `set` and `renew` print the new
-  certificate's end date, or the CA's error and exit 1. They need a bmcd newer
-  than v2.56.0 on the board.
+  certificate's end date, or the CA's error and exit 1. They need bmcd
+  v2.57.0 or newer on the board.
 
 ## [v3.3.0] — 2026-12-25
 

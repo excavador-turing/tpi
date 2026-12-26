@@ -80,7 +80,7 @@ name.
 
 The board can get its HTTPS certificate from a certificate authority of your
 own that speaks ACME (step-ca and OpenBao do, for example) and renew it by
-itself. These commands need a bmcd newer than v2.56.0 on the board.
+itself. These commands need bmcd v2.57.0 or newer on the board.
 
 ```shell
 tpi tls acme show
