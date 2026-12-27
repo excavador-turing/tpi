@@ -120,6 +120,41 @@ tpi ssh-key remove SHA256:...           # asks first; --yes does not
 `add` takes one public key. A private key is refused before anything is sent.
 With `--json`, `remove` needs `--yes`.
 
+## Password
+
+`tpi password` changes the password of the board's account: `root`, or the one
+named with `--user`. It needs firmware v2.28.0 or later.
+
+```shell
+tpi password                                     # asks, and hides what you type
+tpi --password-file ~/.config/tpi-password password \
+  --new-password-file ~/.config/tpi-password.new
+printf '%s\n' "$NEW" | tpi password --new-password-stdin   # asks for the current one
+```
+
+The new password has at least 12 characters and no newline, carriage return,
+colon or NUL. No option or variable takes it: type it, or give a file that is
+private to you (`chmod 600`), or stdin. `--new-password-stdin` cannot be
+combined with `--password-stdin`. With `--json` nothing is asked, so both
+passwords must come from a file or stdin. The board signs out every session,
+tpi deletes its saved token, and the next command asks to log in. If the board
+does not answer, the password may have been changed; tpi does not try again.
+
+Both commands work over several boards in a loop. Each board gives its own
+result, so read every one: a failure on one says nothing about the others.
+
+```shell
+for host in board-a board-b; do
+  tpi --host "$host" ssh-key add ~/.ssh/id_ed25519.pub
+done
+
+for host in board-a board-b; do
+  echo "$host"
+  tpi --host "$host" --password-file ~/.config/tpi-password password \
+    --new-password-file ~/.config/tpi-password.new
+done
+```
+
 ## Installation
 
 `tpi` is built and released by this fork. Its releases are at

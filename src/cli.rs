@@ -191,6 +191,14 @@ pub enum Commands {
     #[command(arg_required_else_help = true)]
     SshKey(SshKeyArgs),
 
+    /// Change the password of the board's account: `--user`, else root.
+    ///
+    /// The new password is asked for twice, or read with
+    /// `--new-password-file` or `--new-password-stdin`. The current one is the
+    /// password given for the login, else it is asked for. The board signs out
+    /// every session, so the next command asks to log in.
+    Password(PasswordArgs),
+
     /// The on-board Ethernet switch: which ports can talk to which
     #[command(arg_required_else_help = true)]
     Network(NetworkArgs),
@@ -841,6 +849,20 @@ pub struct TlsInstallArgs {
 }
 
 #[derive(Args, Clone)]
+pub struct PasswordArgs {
+    /// Read the new password from this file. The file must not be readable or
+    /// writable by the group or by anyone else. One trailing newline is not
+    /// part of the password.
+    #[arg(long, value_name = "FILE", conflicts_with = "new_password_stdin")]
+    pub new_password_file: Option<PathBuf>,
+
+    /// Read the new password from stdin. One trailing newline is not part of
+    /// the password. Not together with `--password-stdin`.
+    #[arg(long)]
+    pub new_password_stdin: bool,
+}
+
+#[derive(Args, Clone)]
 pub struct SshKeyArgs {
     #[command(subcommand)]
     pub cmd: SshKeyCmd,
@@ -1038,6 +1060,22 @@ pub fn resolve_password(args: &Cli) -> Result<Option<String>> {
         );
     }
     Ok(args.password.clone())
+}
+
+/// The new password of `tpi password` from a file or stdin, `None` when it is
+/// to be asked for. There is no argument or variable that holds it.
+pub(crate) fn read_new_password(args: &PasswordArgs) -> Result<Option<String>> {
+    if args.new_password_stdin {
+        let mut text = String::new();
+        std::io::stdin()
+            .read_to_string(&mut text)
+            .context("reading the new password from stdin")?;
+        return Ok(Some(one_trailing_newline(text)));
+    }
+    args.new_password_file
+        .as_deref()
+        .map(|path| read_secret_file(path, "new password file"))
+        .transpose()
 }
 
 /// A file written by `printf '%s\n'` carries a newline that is not part of

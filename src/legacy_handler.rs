@@ -107,6 +107,16 @@ impl LegacyHandler {
     pub fn new(host: String, args: &Cli) -> anyhow::Result<Self> {
         let json = args.json;
         let version = args.api_version.expect("Missing API version");
+        // Before `resolve_password` reads stdin.
+        if let Some(Commands::Password(password)) = &args.command {
+            if password.new_password_stdin && args.password_stdin {
+                bail!(
+                    "--password-stdin and --new-password-stdin both read stdin, which holds one \
+                     password; give one of them in a file (--password-file or \
+                     --new-password-file)"
+                );
+            }
+        }
         let creds = (args.user.clone(), crate::cli::resolve_password(args)?);
         let user_agent = PlatformInfo::new()
             .map(|nfo| {
@@ -206,6 +216,9 @@ impl LegacyHandler {
                 return fork_cmd::ssh_key_cmd(&self.request, &self.client, &args.cmd, self.json)
                     .await
             }
+            Commands::Password(args) => {
+                return fork_cmd::password_cmd(&self.request, &self.client, args, self.json).await
+            }
             Commands::Ntp(args) => {
                 return fork_cmd::ntp_cmd(&self.request, &self.client, args.cmd.as_ref(), self.json)
                     .await
@@ -275,6 +288,7 @@ impl LegacyHandler {
             | Commands::Config(_)
             | Commands::Tls(_)
             | Commands::SshKey(_)
+            | Commands::Password(_)
             | Commands::Network(_) => {
                 unreachable!("handled by the fork dispatch above")
             }
