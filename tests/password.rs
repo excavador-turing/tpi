@@ -237,12 +237,14 @@ fn the_saved_token_is_removed_only_when_changed() {
 
 #[test]
 fn a_saved_token_does_not_replace_the_login() {
-    let dir = scratch();
-    let (port, seen) = board("403 Forbidden", "{}", CHANGED);
-    saved_token(&dir, port);
-    let run = change(&dir, port, &[]);
-    assert_eq!(run.code, Some(1), "{}", run.stderr);
-    assert_eq!(paths(&seen), ["/api/bmc/authenticate"]);
+    for refused in ["401 Unauthorized", "403 Forbidden"] {
+        let dir = scratch();
+        let (port, seen) = board(refused, "{}", CHANGED);
+        saved_token(&dir, port);
+        let run = change(&dir, port, &[]);
+        assert_eq!(run.code, Some(1), "{}", run.stderr);
+        assert_eq!(paths(&seen), ["/api/bmc/authenticate"]);
+    }
 }
 
 #[test]
@@ -410,6 +412,8 @@ fn a_failure_before_the_change_sends_no_new_password() {
     let dir = scratch();
     for (login, card, expected) in [
         ("403 Forbidden", "{}", "nothing was changed"),
+        // bmcd after 2.58.0 answers a wrong password with 401, not 403.
+        ("401 Unauthorized", "{}", "nothing was changed"),
         (
             "429 Too Many Requests\r\nretry-after: 5",
             "{}",
