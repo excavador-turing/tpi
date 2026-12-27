@@ -527,7 +527,7 @@ under his authorship, and review fixes on top. Thank you, Daniel.
   The daemon's own summary says the opposite, and every firmware flash this
   estate has done measured it: all four modules stayed powered and their
   Kubernetes nodes never restarted. A warning that overstates the blast radius
-  talks people out of a reboot they should do (SQU-200).
+  talks people out of a reboot they should do.
 
 - **`tpi power status` broke on a rail the board could not read.** The daemon
   answers `"Unknown"` as a third value — its own schema says so — and the
@@ -559,7 +559,7 @@ under his authorship, and review fixes on top. Thank you, Daniel.
 ### Fixed
 
 - **Renaming a board does not move its metrics history, and the tool stops
-  saying it does** (SQU-191). `tpi hostname <name>` told the operator, on
+  saying it does**. `tpi hostname <name>` told the operator, on
   success and in `--help`, that the metrics `instance` label changed with the
   rename and that a Prometheus history would not follow the board across it.
 
@@ -621,7 +621,7 @@ under his authorship, and review fixes on top. Thank you, Daniel.
 
 ### Fixed
 
-- **1.5.0's fix did not work; this one does** (SQU-184). 1.5.0 asked the board
+- **1.5.0's fix did not work; this one does**. 1.5.0 asked the board
   to re-poll its sources and resolved against the answer. But
   `firmware_available&refresh=1` **does not fetch** — the daemon spawns the
   poll and returns the cached list immediately, with `refreshing` set. So the
@@ -660,7 +660,7 @@ under his authorship, and review fixes on top. Thank you, Daniel.
 ### Fixed
 
 - **`firmware install` no longer refuses the command `firmware check` just
-  printed** (SQU-184). The two read different caches with independent timing:
+  printed**. The two read different caches with independent timing:
   `check` asks the board's update checker, which reaches GitHub, while
   `install` resolved the requested version against the firmware catalogue,
   whose entries are fresh for half an hour. For up to that long after a
@@ -686,7 +686,7 @@ under his authorship, and review fixes on top. Thank you, Daniel.
 
 ### Removed
 
-- **`tpi metrics show | rotate`** (SQU-178). The metrics token is gone from
+- **`tpi metrics show | rotate`**. The metrics token is gone from
   the daemon: `/metrics` moved to its own listener on port 9110 that takes no
   credential, so there is nothing left to show or rotate. A script that calls
   this now gets a clear "unrecognized subcommand" from clap rather than a
@@ -701,7 +701,7 @@ under his authorship, and review fixes on top. Thank you, Daniel.
 ### Added
 
 - **`tpi cooling set <device> <speed> --hold`** holds the fan at a step by
-  pausing the zone's governor, and **`--auto`** hands it back (SQU-170).
+  pausing the zone's governor, and **`--auto`** hands it back.
   Without `--hold` the command means what it always did: write the step and let
   the governor take it back a few seconds later. `--override` is accepted as an
   alias for `--hold`.
@@ -796,19 +796,19 @@ real hardware, and the examples in the documentation had never been produced.
 
 ### Added
 
-- **`tpi hostname [<name>]`** (SQU-138). Prints the live name, and the one that
+- **`tpi hostname [<name>]`**. Prints the live name, and the one that
   takes effect at the next boot when the two disagree — which happens when
   somebody has run `hostname` by hand. Setting it says, *before* it happens,
   that the metrics `instance` label moves with the name and a Prometheus
   history will not follow the board across the rename. That is the part nobody
   expects, and renaming back does not undo it.
-- **`tpi ntp show | set <servers…>`** (SQU-167). The first server is the
+- **`tpi ntp show | set <servers…>`**. The first server is the
   preferred one. `set` with no servers goes back to the pool the image ships
   with. `show` prints the clock's state underneath, and says outright when the
   board's firmware has no `sourcedir` line — a saved list that is silently
   never read is the one failure printing the servers cannot reveal.
-- **`tpi config export [--file] [--with-secrets]` and `tpi config import <file>`**
-  (SQU-142). `--with-secrets` includes the metrics token and warns **on
+- **`tpi config export [--file] [--with-secrets]` and `tpi config import <file>`**.
+  `--with-secrets` includes the metrics token and warns **on
   stderr** that the file is now a credential; when the export goes to stdout it
   says nothing, because stdout is being piped somewhere and a stray sentence
   would land in the file.
@@ -828,8 +828,8 @@ real hardware, and the examples in the documentation had never been produced.
 
 ### Fixed
 
-- **`firmware install` could not install anything the `local` source listed**
-  (SQU-168). It posted `firmware_install&source=local`, which the daemon
+- **`firmware install` could not install anything the `local` source listed**.
+  It posted `firmware_install&source=local`, which the daemon
   refuses by design — *"a local image is installed through
   `opt=set&type=firmware` with `local=1`"* — so an image parked on the SD card
   resolved correctly and then failed with a 400. Found while flashing the

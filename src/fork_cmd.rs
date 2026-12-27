@@ -1975,7 +1975,7 @@ mod tests {
         );
     }
 
-    /// SQU-184: a stale catalogue made `firmware install` refuse the command
+    /// A stale catalogue made `firmware install` refuse the command
     /// `firmware check` had just printed. The fix re-resolves against a forced
     /// poll, so what matters is that the same question asked of a fresher
     /// catalogue gives a different answer -- and that the positions returned
