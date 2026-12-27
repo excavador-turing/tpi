@@ -121,7 +121,7 @@ impl Prompt {
         }
 
         match key.code {
-            KeyCode::Char(c) => self.insert_char(c),
+            KeyCode::Char(c) if !is_shortcut(c, key.modifiers) => self.insert_char(c),
             KeyCode::Delete => {
                 if !self.input.is_empty() {
                     self.delete();
@@ -188,6 +188,13 @@ enum LineEnd {
     Edit,
     Submit,
     Abort,
+}
+
+/// A letter with Ctrl or with Alt is a shortcut, not text. Both together is
+/// how Windows reports AltGr, which types characters.
+fn is_shortcut(c: char, modifiers: KeyModifiers) -> bool {
+    c.is_alphabetic()
+        && (modifiers.contains(KeyModifiers::CONTROL) != modifiers.contains(KeyModifiers::ALT))
 }
 
 fn decide(key: &event::KeyEvent) -> LineEnd {
@@ -259,6 +266,23 @@ mod tests {
         prompt.backspace();
         assert_eq!(prompt.text(), "");
         assert_eq!(prompt.cursor_idx, 0);
+    }
+
+    #[test]
+    fn a_letter_with_control_or_alt_is_not_typed_and_altgr_is() {
+        let mut prompt = at("", 0);
+        let mut press = |c, modifiers| {
+            let key = event::KeyEvent::new(KeyCode::Char(c), modifiers);
+            assert!(prompt.handle_key(key).unwrap());
+            prompt.text()
+        };
+        assert_eq!(press('u', KeyModifiers::CONTROL), "");
+        assert_eq!(press('b', KeyModifiers::ALT), "");
+        assert_eq!(press('C', KeyModifiers::CONTROL | KeyModifiers::SHIFT), "");
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        assert_eq!(press('ą', altgr), "ą");
+        assert_eq!(press('@', altgr), "ą@");
+        assert_eq!(press('A', KeyModifiers::SHIFT), "ą@A");
     }
 
     #[test]

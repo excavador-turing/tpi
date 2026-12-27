@@ -53,8 +53,7 @@ fn board(login: &'static str, card: &'static str, answer: Answer) -> (u16, Seen)
             }
             let path = line.split(' ').nth(1).unwrap().to_string();
             let login_path = path.ends_with("/authenticate");
-            // The localhost build asks without a token first; the 401 is what
-            // makes it log in.
+            // Both builds log in first; a request without a token is refused.
             let (status, body) = if !login_path && !authorized {
                 ("401 Unauthorized", "login required")
             } else {
@@ -206,28 +205,76 @@ fn json_is_one_value_and_the_account_is_the_user() {
     assert!(body.contains(r#""username":"ada""#));
 }
 
+/// Put a saved login token for the board on `port` under `dir`.
+fn saved_token(dir: &Path, port: u16) -> PathBuf {
+    // The cache is keyed by the endpoint; `-a v1` is http.
+    let key: String = format!("http://127.0.0.1:{port}")
+        .bytes()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    // `dirs::cache_dir` on Linux, then on macOS.
+    let root = if cfg!(target_os = "macos") {
+        dir.join("Library/Caches")
+    } else {
+        dir.to_path_buf()
+    };
+    let tokens = root.join("tpi/tokens");
+    std::fs::create_dir_all(&tokens).unwrap();
+    std::fs::write(tokens.join(&key), "saved").unwrap();
+    tokens.join(&key)
+}
+
 #[test]
 fn the_saved_token_is_removed_only_when_changed() {
     for (answer, kept) in [(CHANGED, false), (Some(("403 Forbidden", "{}")), true)] {
         let dir = scratch();
         let (port, _) = accepting(answer);
-        // The cache is keyed by the endpoint; `-a v1` is http.
-        let key: String = format!("http://127.0.0.1:{port}")
-            .bytes()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        // `dirs::cache_dir` on Linux, then on macOS.
-        let root = if cfg!(target_os = "macos") {
-            dir.join("Library/Caches")
-        } else {
-            dir.clone()
-        };
-        let tokens = root.join("tpi/tokens");
-        std::fs::create_dir_all(&tokens).unwrap();
-        std::fs::write(tokens.join(&key), "saved").unwrap();
+        let token = saved_token(&dir, port);
         change(&dir, port, &[]);
-        assert_eq!(tokens.join(&key).exists(), kept);
+        assert_eq!(token.exists(), kept);
     }
+}
+
+#[test]
+fn a_saved_token_does_not_replace_the_login() {
+    let dir = scratch();
+    let (port, seen) = board("403 Forbidden", "{}", CHANGED);
+    saved_token(&dir, port);
+    let run = change(&dir, port, &[]);
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert_eq!(paths(&seen), ["/api/bmc/authenticate"]);
+}
+
+#[test]
+fn a_redirect_is_not_followed() {
+    let target = TcpListener::bind("127.0.0.1:0").unwrap();
+    target.set_nonblocking(true).unwrap();
+    let status: &'static str = Box::leak(
+        format!(
+            "307 Temporary Redirect\r\nlocation: http://{}/elsewhere",
+            target.local_addr().unwrap()
+        )
+        .into_boxed_str(),
+    );
+    let dir = scratch();
+    // The change.
+    let (port, _) = accepting(Some((status, "")));
+    let run = change(&dir, port, &[]);
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(
+        run.stderr.contains("MAY have been changed"),
+        "{}",
+        run.stderr
+    );
+    // The login.
+    let (port, seen) = board(status, "{}", CHANGED);
+    let run = change(&dir, port, &[]);
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(run.stderr.contains("nothing was changed"), "{}", run.stderr);
+    assert_eq!(paths(&seen), ["/api/bmc/authenticate"]);
+    // Nothing ever connected to where the redirects point.
+    let error = target.accept().unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
 }
 
 #[test]
@@ -323,12 +370,33 @@ fn each_refusal_says_what_happened() {
         (Some(("200 OK", "<!doctype html>")), "too old"),
         (Some(("200 OK", "{}")), "MAY have been"),
         (Some(("500 Internal Server Error", "{}")), "MAY have been"),
+        (
+            Some(("502 Bad Gateway", "<html>bad gateway</html>")),
+            "MAY have been",
+        ),
+        (
+            Some(("504 Gateway Timeout", "<html>timeout</html>")),
+            "MAY have been",
+        ),
+        (
+            Some(("403 Forbidden", "<html>no</html>")),
+            "403 Forbidden. Nothing was changed.",
+        ),
+        (
+            Some(("401 Unauthorized", "login required")),
+            "401 Unauthorized. Nothing was changed.",
+        ),
         (None, "MAY have been changed"),
     ] {
         let (port, seen) = accepting(answer);
         let run = change(&dir, port, &[]);
         assert_eq!(run.code, Some(1), "{}", run.stderr);
         assert!(run.stderr.contains(expected), "{}", run.stderr);
+        if answer
+            .is_some_and(|(status, _)| !status.starts_with("200") && !status.starts_with("404"))
+        {
+            assert!(!run.stderr.contains("too old"), "{}", run.stderr);
+        }
         let posts = paths(&seen)
             .iter()
             .filter(|p| p.ends_with("/password"))

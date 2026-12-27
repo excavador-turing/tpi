@@ -413,6 +413,9 @@ pub async fn change_password(
     });
     let mut req = request.to_path(reqwest::Method::POST, PASSWORD_PATH, Some(&body))?;
     *req.timeout_mut() = Some(PASSWORD_TIMEOUT);
+    // No second login and POST. A redirect is not followed either: the client
+    // of this command has that off.
+    req.send_once();
 
     let response = match req.send(client.clone()).await {
         Ok(response) => response,
@@ -440,8 +443,10 @@ pub async fn change_password(
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         bail!("password: too many wrong passwords; try again {wait}. Nothing was changed.");
     }
-    let html = bytes.trim_ascii_start().starts_with(b"<");
-    if html
+    // An old daemon serves its web page with 200. HTML with another status is a
+    // gateway's or an error page, and says nothing about the firmware.
+    let web_page = status == reqwest::StatusCode::OK && bytes.trim_ascii_start().starts_with(b"<");
+    if web_page
         || (status == reqwest::StatusCode::NOT_FOUND && endpoint_is_absent(status, parsed.as_ref()))
     {
         bail!(
