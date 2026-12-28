@@ -384,6 +384,95 @@ pub async fn call_path(
         .map(crate::sanitize::json)
 }
 
+/// The daemon's path for changing a local account's password.
+pub const PASSWORD_PATH: &str = "access/password";
+
+/// How long the board may take to answer a password change.
+const PASSWORD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What is true after a password change that got no usable answer.
+const MAYBE_CHANGED: &str = "The password MAY have been changed. tpi does not send it again: try \
+                             to log in with the new password, then with the old one.";
+
+/// Ask the board to change a password. Sent once. Every error says whether
+/// the password can have changed.
+///
+/// Not [`call_path`]: success is 204 with no body, which that reads as an
+/// endpoint the board has not got.
+pub async fn change_password(
+    request: &Request,
+    client: &Client,
+    username: &str,
+    current: &str,
+    new: &str,
+) -> Result<()> {
+    let body = serde_json::json!({
+        "username": username,
+        "current_password": current,
+        "new_password": new,
+    });
+    let mut req = request.to_path(reqwest::Method::POST, PASSWORD_PATH, Some(&body))?;
+    *req.timeout_mut() = Some(PASSWORD_TIMEOUT);
+    // No second login and POST. A redirect is not followed either: the client
+    // of this command has that off.
+    req.send_once();
+
+    let response = match req.send(client.clone()).await {
+        Ok(response) => response,
+        // No connection, so nothing left this machine.
+        Err(error)
+            if error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_connect) =>
+        {
+            return Err(error.context("password: nothing was changed"));
+        }
+        Err(error) => return Err(error.context(format!("password: no answer. {MAYBE_CHANGED}"))),
+    };
+
+    let status = response.status();
+    let wait = crate::request::retry_after(response.headers());
+    if status == reqwest::StatusCode::NO_CONTENT {
+        return Ok(());
+    }
+    // The status is enough from here on; a body that cannot be read is one
+    // that says nothing.
+    let bytes = response.bytes().await.unwrap_or_default();
+    let parsed: Option<serde_json::Value> = serde_json::from_slice(&bytes).ok();
+
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        bail!("password: too many wrong passwords; try again {wait}. Nothing was changed.");
+    }
+    // An old daemon serves its web page with 200. HTML with another status is a
+    // gateway's or an error page, and says nothing about the firmware.
+    let web_page = status == reqwest::StatusCode::OK && bytes.trim_ascii_start().starts_with(b"<");
+    if web_page
+        || (status == reqwest::StatusCode::NOT_FOUND && endpoint_is_absent(status, parsed.as_ref()))
+    {
+        bail!(
+            "password: this board's daemon has no {PASSWORD_PATH}. Its firmware is too old: \
+             `tpi firmware check` will say whether an update is available. Nothing was changed."
+        );
+    }
+    if status.is_success() {
+        // The board answers 204. Anything else is not from this endpoint.
+        bail!("password: an unexpected answer ({status}). {MAYBE_CHANGED}");
+    }
+
+    // Only the board's sentence, never the raw body, and not one that
+    // repeats a password.
+    let sentence = parsed
+        .as_ref()
+        .and_then(|body| refusal(status, body, "password"))
+        .map(|error| error.to_string())
+        .filter(|text| !text.contains(new) && (current.is_empty() || !text.contains(current)))
+        .unwrap_or_else(|| format!("password: the board answered {status}"));
+    if status.is_client_error() {
+        bail!("{sentence}. Nothing was changed.");
+    }
+    bail!("{sentence}. {MAYBE_CHANGED}")
+}
+
 /// [`call_path`] with the board's strings as they came, for a caller that
 /// shows control characters escaped instead of dropping them. Nothing from it
 /// may reach the terminal as it is.

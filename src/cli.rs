@@ -194,6 +194,14 @@ pub enum Commands {
     /// The collector that receives the BMC's system log
     Syslog(SyslogArgs),
 
+    /// Change the password of the board's account: `--user`, else root.
+    ///
+    /// The new password is asked for twice, or read with
+    /// `--new-password-file` or `--new-password-stdin`. The current one is the
+    /// password given for the login, else it is asked for. The board signs out
+    /// every session, so the next command asks to log in.
+    Password(PasswordArgs),
+
     /// The on-board Ethernet switch: which ports can talk to which
     #[command(arg_required_else_help = true)]
     Network(NetworkArgs),
@@ -844,6 +852,21 @@ pub struct TlsInstallArgs {
 }
 
 #[derive(Args, Clone)]
+pub struct PasswordArgs {
+    /// Read the new password from this file. The file must not be readable or
+    /// writable by the group or by anyone else. One trailing newline is not
+    /// part of the password.
+    #[arg(long, value_name = "FILE", conflicts_with = "new_password_stdin")]
+    pub new_password_file: Option<PathBuf>,
+
+    /// Read the new password from stdin. One trailing newline is not part of
+    /// the password. Not from a terminal, which would show it, and not
+    /// together with `--password-stdin`.
+    #[arg(long)]
+    pub new_password_stdin: bool,
+}
+
+#[derive(Args, Clone)]
 pub struct SshKeyArgs {
     #[command(subcommand)]
     pub cmd: SshKeyCmd,
@@ -1118,6 +1141,47 @@ pub fn resolve_password(args: &Cli) -> Result<Option<String>> {
     Ok(args.password.clone())
 }
 
+/// Why `--new-password-stdin` cannot be used here. Checked before anything is
+/// read or asked.
+pub(crate) fn check_new_password_stdin(
+    args: &PasswordArgs,
+    password_stdin: bool,
+    stdin_is_terminal: bool,
+) -> Result<()> {
+    if !args.new_password_stdin {
+        return Ok(());
+    }
+    if password_stdin {
+        bail!(
+            "--password-stdin and --new-password-stdin both read stdin, which holds one \
+             password; give one of them in a file (--password-file or --new-password-file)"
+        );
+    }
+    if stdin_is_terminal {
+        bail!(
+            "--new-password-stdin reads a pipe or a file, and stdin is a terminal, which would \
+             show the password. Leave the option out to be asked for it."
+        );
+    }
+    Ok(())
+}
+
+/// The new password of `tpi password` from a file or stdin, `None` when it is
+/// to be asked for. There is no argument or variable that holds it.
+pub(crate) fn read_new_password(args: &PasswordArgs) -> Result<Option<String>> {
+    if args.new_password_stdin {
+        let mut text = String::new();
+        std::io::stdin()
+            .read_to_string(&mut text)
+            .context("reading the new password from stdin")?;
+        return Ok(Some(one_trailing_newline(text)));
+    }
+    args.new_password_file
+        .as_deref()
+        .map(|path| read_secret_file(path, "new password file"))
+        .transpose()
+}
+
 /// A file written by `printf '%s\n'` carries a newline that is not part of
 /// the password. Only that one trailing line ending is removed.
 fn one_trailing_newline(mut text: String) -> String {
@@ -1309,6 +1373,21 @@ mod password_source {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(read_password_file(&path).unwrap(), "s3cret");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_password_is_not_read_from_a_terminal() {
+        use super::{check_new_password_stdin, PasswordArgs};
+        let args = |new_password_stdin| PasswordArgs {
+            new_password_file: None,
+            new_password_stdin,
+        };
+        let error = check_new_password_stdin(&args(true), false, true).unwrap_err();
+        assert!(error.to_string().contains("terminal"), "{error}");
+        assert!(check_new_password_stdin(&args(true), false, false).is_ok());
+        // Without the option a terminal is where the questions are asked.
+        assert!(check_new_password_stdin(&args(false), false, true).is_ok());
+        assert!(check_new_password_stdin(&args(false), true, true).is_ok());
     }
 
     #[test]

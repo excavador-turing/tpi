@@ -27,8 +27,8 @@ use reqwest::{Client, Method};
 
 use crate::cli::{
     AddressApplyArgs, AddressCmd, ConfigCmd, HostnameArgs, InstallArgs, ListArgs, NtpCmd,
-    SecondUplinkArg, SourceAddArgs, SourceKindArg, SourcesCmd, SshKeyCmd, SwitchApplyArgs,
-    SwitchCmd, SwitchPresetArg, SyslogCmd, SyslogProtocol, SyslogSetArgs, TlsCmd,
+    PasswordArgs, SecondUplinkArg, SourceAddArgs, SourceKindArg, SourcesCmd, SshKeyCmd,
+    SwitchApplyArgs, SwitchCmd, SwitchPresetArg, SyslogCmd, SyslogProtocol, SyslogSetArgs, TlsCmd,
 };
 use crate::fork::{
     self, About, Relation, Source, SourceKind, Sources, SINCE_ADDRESS, SINCE_CONFIG,
@@ -2798,6 +2798,129 @@ pub async fn ssh_key_cmd(
     }
 
     Ok(0)
+}
+
+/// The shortest password the daemon takes, in characters.
+const MIN_PASSWORD_CHARS: usize = 12;
+
+/// Why a new password is not sent. No message repeats it.
+fn check_new_password(new: &str, current: &str) -> Result<()> {
+    if new.contains(['\n', '\r', ':', '\0']) {
+        bail!(
+            "password: the new password cannot contain a newline, a carriage return, a colon or \
+             a NUL. Nothing was sent."
+        );
+    }
+    if new.chars().count() < MIN_PASSWORD_CHARS {
+        bail!(
+            "password: the new password is too short: at least {MIN_PASSWORD_CHARS} characters. \
+             Nothing was sent."
+        );
+    }
+    if new == current {
+        bail!("password: the new password is the same as the current one. Nothing was sent.");
+    }
+    Ok(())
+}
+
+/// Ask for a password without showing it. `source` says how a run that cannot
+/// ask gives it instead.
+fn ask_password(msg: &'static str, json: bool, source: &str) -> Result<String> {
+    // A question would end up inside the JSON.
+    if json {
+        bail!("password: with --json nothing is asked; {source}");
+    }
+    // Without this the prompt waits on the controlling terminal, or for ever.
+    if !std::io::stdin().is_terminal() {
+        bail!("password: stdin is not a terminal, so nothing can be asked; {source}");
+    }
+    crate::prompt::password(msg)
+}
+
+/// `tpi password` -- change the password of the board's account.
+pub async fn password_cmd(
+    request: &Request,
+    client: &Client,
+    args: &PasswordArgs,
+    json: bool,
+) -> Result<u8> {
+    request.check_cleartext()?;
+    let (user, given) = request.given_credentials();
+    let user = user.unwrap_or("root").to_owned();
+
+    // A file or stdin that cannot be used is reported before anything is asked.
+    let from_source = crate::cli::read_new_password(args)?;
+    let current = match given {
+        Some(password) => password.to_owned(),
+        None => ask_password(
+            "Current password",
+            json,
+            "give the current one with --password-file",
+        )?,
+    };
+    let new = match from_source {
+        Some(new) => new,
+        None => {
+            let source = "give the new one with --new-password-file or --new-password-stdin";
+            let new = ask_password("New password", json, source)?;
+            // Refused before it is typed a second time.
+            check_new_password(&new, &current)?;
+            if ask_password("New password again", json, source)? != new {
+                bail!("password: the two new passwords differ. Nothing was sent.");
+            }
+            new
+        }
+    };
+    check_new_password(&new, &current)?;
+
+    let mut request = request.to_get()?;
+    request.login_as(&user, &current);
+    // Log in, and learn whether the firmware is new enough, before the new
+    // password is sent: a failure here has changed nothing.
+    fork::call_path(&request, client, Method::GET, "access", None, "password")
+        .await
+        .map_err(|error| error.context("password: nothing was changed"))?;
+    fork::change_password(&request, client, &user, &current, &new).await?;
+    request.forget_token();
+
+    let note = if cfg!(feature = "localhost") {
+        "The board signed out every session."
+    } else {
+        "The board signed out every session: the next command asks to log in."
+    };
+    if json {
+        eprintln!("{note}");
+        return printed_json(&serde_json::json!({ "username": user, "changed": true }));
+    }
+    println!("changed the password of {}", escaped(&user));
+    println!("{note}");
+    Ok(0)
+}
+
+#[cfg(test)]
+mod password_tests {
+    use super::check_new_password;
+
+    #[test]
+    fn the_length_is_counted_in_characters() {
+        // Twelve bytes, six characters.
+        assert!(check_new_password("éééééé", "old").is_err());
+        assert!(check_new_password("éééééééééééé", "old").is_ok());
+        assert!(check_new_password("elevenchars", "old").is_err());
+        assert!(check_new_password("twelve chars", "old").is_ok());
+    }
+
+    #[test]
+    fn forbidden_characters_and_the_old_password_are_refused_unrepeated() {
+        for bad in ["a\n", "a\r", "a:", "a\0"] {
+            let new = format!("long enough pw {bad}");
+            let error = check_new_password(&new, "old").unwrap_err().to_string();
+            assert!(error.contains("cannot contain"), "{error}");
+            assert!(!error.contains("long enough"), "{error}");
+        }
+        let error = check_new_password("long enough pw", "long enough pw").unwrap_err();
+        assert!(error.to_string().contains("same as"), "{error}");
+    }
 }
 
 #[cfg(test)]
