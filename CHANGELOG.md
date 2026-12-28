@@ -36,6 +36,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - In a prompt, Ctrl or Alt together with a letter no longer types that letter.
   In a hidden password it went unseen.
+- **A failed login prints the board's reason when bmcd answers 400 or 401.**
+  Until now only 403 did that. A newer bmcd answers a refused login with 401,
+  so an older `tpi` talking to that board shows `Unexpected status code 401`
+  instead of the reason. This `tpi` still prints the reason when a board
+  answers 403.
+  By danste22 ([@danste22](https://github.com/danste22),
+  [#58](https://github.com/excavador-turing/tpi/pull/58)). Thank you.
 
 ## [v3.4.0] — 2026-12-26
 

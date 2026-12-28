@@ -538,7 +538,9 @@ async fn request_token(
 
             Ok(token)
         }
-        StatusCode::FORBIDDEN => bail!(
+        // A refused login used to be 403. A newer bmcd answers 401, and a
+        // body it cannot read is 400. All three carry the reason as text.
+        StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => bail!(
             "{}",
             resp.text()
                 .await
@@ -1300,5 +1302,75 @@ mod tests {
                 "authorization: Bearer fresh".to_string(),
             ]
         );
+    }
+
+    /// Answers `POST /api/bmc/authenticate` with `status` and `reason`.
+    /// Other paths are not used: the login is the request under test.
+    fn board_that_refuses_login(status: &'static str, reason: &'static str) -> String {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut length = 0usize;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = header.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                }
+                let mut body = vec![0u8; length];
+                reader.read_exact(&mut body).unwrap();
+                let (code, body) = if line.contains("/authenticate") {
+                    (status, reason)
+                } else {
+                    ("200 OK", r#"{"response":[{"result":"ok"}]}"#)
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {code}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        host
+    }
+
+    async fn login_error(status: &'static str, reason: &'static str) -> String {
+        let host = board_that_refuses_login(status, reason);
+        let creds = (Some("root".to_owned()), Some("secret".to_owned()));
+        let client = Client::builder().no_proxy().build().unwrap();
+        request_token(&host, ApiVersion::V1, &creds, &client, true, true)
+            .await
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn a_login_403_prints_the_board_reason() {
+        let text = login_error("403 Forbidden", "Invalid username or password").await;
+        assert_eq!(text, "Invalid username or password");
+    }
+
+    #[tokio::test]
+    async fn a_login_401_prints_the_board_reason() {
+        let text = login_error("401 Unauthorized", "Invalid username or password").await;
+        assert_eq!(text, "Invalid username or password");
+    }
+
+    #[tokio::test]
+    async fn a_login_400_prints_the_board_reason() {
+        let text = login_error("400 Bad Request", "username and password are required").await;
+        assert_eq!(text, "username and password are required");
     }
 }
