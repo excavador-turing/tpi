@@ -18,8 +18,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - **`tpi otlp show`, `set`, `off` and `test`** let the board send its log
-  records to an OpenTelemetry collector or another OTLP/HTTP receiver. `set`
-  takes the URL, a CA certificate from a file and headers. A header value is a
+  records to an OpenTelemetry collector or another OTLP/HTTP receiver. The
+  export is off until you turn it on with `set`. `set` takes the URL, a CA certificate from a file and headers. A header value is a
   secret: `tpi` asks for it without showing it, or reads it from a file or
   stdin, never from an argument. `off` keeps the settings. `test` sends one
   record and exits 1 if the server did not take it. They need bmcd v2.60.0 or
