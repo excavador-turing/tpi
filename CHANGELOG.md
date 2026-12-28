@@ -26,6 +26,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   login is logged. With UDP, boot lines can be lost. A board whose daemon
   has no `/api/bmc/syslog` is told that, rather than a raw 404. An IPv6
   collector is written in brackets, as `[IPv6]`.
+
+## [v3.5.0] — 2026-12-28
+
+### Added
+
 - **`tpi password`** changes the password of the board's account. It asks for
   the new password, or reads it from a file or a pipe, never from an argument.
   It logs in with the current password first and sends the new one a single
