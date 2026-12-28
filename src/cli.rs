@@ -910,7 +910,7 @@ pub struct SyslogSetArgs {
     /// Stop sending. The last host, port and protocol stay.
     #[arg(long, required_unless_present = "enable", conflicts_with = "enable")]
     pub disable: bool,
-    /// Hostname, IPv4 address, or IPv6 address of the collector
+    /// Hostname, IPv4 address, or IPv6 address in brackets of the collector
     ///
     /// Named `--collector` because `--host` is already the board tpi talks to.
     #[arg(
