@@ -24,7 +24,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   to. `set --disable` stops sending and keeps the last host, port and
   protocol. Traffic to the collector is plaintext. A name typed at a failed
   login is logged. With UDP, boot lines can be lost. A board whose daemon
-  has no `/api/bmc/syslog` is told that, rather than a raw 404.
+  has no `/api/bmc/syslog` is told that, rather than a raw 404. An IPv6
+  collector is written in brackets, as `[IPv6]`.
 
 ## [v3.6.0] — 2026-12-29
 
