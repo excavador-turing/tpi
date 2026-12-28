@@ -15,6 +15,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [v3.5.0] — 2026-12-28
+
 ### Added
 
 - **`tpi password`** changes the password of the board's account. It asks for
