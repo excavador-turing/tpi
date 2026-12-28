@@ -292,15 +292,15 @@ fn dropped_and_unencrypted_headers_are_said() {
     for (args, expected) in [
         (
             vec!["set", "https://other.example.com/v1/logs"],
-            "because the scheme, host or port changes",
+            "because the scheme, host or port changed",
         ),
         (
             vec!["set", URL, "--ca", &ca],
-            "because the CA certificate changes",
+            "because the CA certificate changed",
         ),
         (
             vec!["set", URL, "--header-file", &x],
-            "replace all the stored ones. The board drops: authorization",
+            "replaced all the stored ones. The board dropped: authorization",
         ),
         (
             vec!["set", "http://192.0.2.1/v1/logs", "--header-file", &x],
@@ -318,8 +318,78 @@ fn dropped_and_unencrypted_headers_are_said() {
     ] {
         let run = tpi(&dir, port, &args, "");
         assert_eq!(run.code, Some(0), "{}", run.stderr);
-        assert!(!run.stderr.contains("the board drops"), "{}", run.stderr);
+        assert!(!run.stderr.contains("the board dropped"), "{}", run.stderr);
         assert!(!run.stderr.contains("without encryption"), "{}", run.stderr);
+    }
+}
+
+/// A board that has a header and a CA, and refuses every change.
+#[test]
+fn a_refused_change_drops_nothing_and_says_so_of_nothing() {
+    let dir = scratch();
+    let token = file(&dir, "token", SECRET, 0o600);
+    let host = format!("Host={token}");
+    let mut stored = view(Some(URL), &["authorization"]);
+    stored["ca_certificate"] = json!(CA);
+    let (port, seen) = board("2.60.0", move |method, _| match method {
+        "GET" => ("200 OK", stored.to_string()),
+        _ => (
+            "400 Bad Request",
+            json!({ "response": [{ "result": "that header cannot be set" }] }).to_string(),
+        ),
+    });
+    for args in [
+        vec!["set", URL, "--header-file", &host],
+        vec!["set", "https://other.example.com/v1/logs"],
+    ] {
+        let run = tpi(&dir, port, &args, "");
+        assert_eq!(run.code, Some(1), "{}", run.stderr);
+        assert!(run.stderr.contains("cannot be set"), "{}", run.stderr);
+        for said in ["dropped", "replaced", "stored CA"] {
+            assert!(!run.stderr.contains(said), "{args:?}: {}", run.stderr);
+        }
+    }
+    assert_eq!(puts(&seen).len(), 2);
+}
+
+#[test]
+fn a_ca_that_stays_for_another_host_is_said() {
+    let dir = scratch();
+    let ca = file(&dir, "ca.pem", CA, 0o644);
+    let mut stored = view(Some(URL), &[]);
+    stored["ca_certificate"] = json!(CA);
+    let (port, _) = storing(stored);
+    let other = "https://other.example.com/v1/logs";
+
+    for more in [&[][..], &["--json"]] {
+        let mut args = vec!["set", other];
+        args.extend_from_slice(more);
+        let run = tpi(&dir, port, &args, "");
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        assert!(
+            run.stderr
+                .contains("the stored CA certificate stays, and the board trusts no other"),
+            "{}",
+            run.stderr
+        );
+        assert!(
+            run.stderr.contains("run this command again with --no-ca"),
+            "{}",
+            run.stderr
+        );
+    }
+    for args in [
+        vec!["set", "https://logs.example.com:4318/v1/logs"],
+        vec!["set", other, "--no-ca"],
+        vec!["set", other, "--ca", &ca],
+    ] {
+        let run = tpi(&dir, port, &args, "");
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        assert!(
+            !run.stderr.contains("stored CA"),
+            "{args:?}: {}",
+            run.stderr
+        );
     }
 }
 

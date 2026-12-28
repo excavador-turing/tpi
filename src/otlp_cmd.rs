@@ -185,26 +185,33 @@ fn header_names(view: &Value) -> Vec<&str> {
         .unwrap_or_default()
 }
 
-/// What to say before a change that costs stored headers, or that sends
-/// headers unencrypted. `ca` is `None` when the CA is not changed.
+/// What to say about one change: before it is sent, and once the board has
+/// taken it. A board that refuses a change keeps everything, so what the
+/// change costs is only said afterwards.
+#[derive(Default)]
+struct Warnings {
+    before: Vec<String>,
+    after: Vec<String>,
+}
+
+/// Headers that are lost or sent unencrypted, and a CA that stays for another
+/// host. `ca` is `None` when the CA is not changed.
 fn warnings(
     view: &Value,
     url: &Url,
     ca: Option<Option<&str>>,
     new_names: &[&str],
     no_headers: bool,
-) -> Vec<String> {
+) -> Warnings {
     let stored = header_names(view);
     let origin = |u: &Url| u.origin().ascii_serialization();
-    let old_origin = text(view, "endpoint")
-        .and_then(|u| Url::parse(u).ok())
-        .map(|u| origin(&u));
-    let same_server = old_origin == Some(origin(url));
+    let old = text(view, "endpoint").and_then(|u| Url::parse(u).ok());
+    let same_server = old.as_ref().map(origin) == Some(origin(url));
     let old_ca = text(view, "ca_certificate");
     let same_ca = ca.is_none_or(|ca| ca == old_ca);
     let kept = new_names.is_empty() && !no_headers && same_server && same_ca;
 
-    let mut out = Vec::new();
+    let mut out = Warnings::default();
     if !new_names.is_empty() {
         let removed: Vec<&str> = stored
             .iter()
@@ -212,26 +219,35 @@ fn warnings(
             .filter(|old| !new_names.iter().any(|new| new.eq_ignore_ascii_case(old)))
             .collect();
         if !removed.is_empty() {
-            out.push(format!(
-                "warning: the headers you give replace all the stored ones. The board drops: {}",
+            out.after.push(format!(
+                "warning: the headers you gave replaced all the stored ones. The board dropped: {}",
                 removed.join(", ")
             ));
         }
     } else if !no_headers && !kept && !stored.is_empty() {
         let why = if same_server {
-            "the CA certificate changes"
+            "the CA certificate changed"
         } else {
-            "the scheme, host or port changes"
+            "the scheme, host or port changed"
         };
-        out.push(format!(
-            "warning: the board drops the stored headers ({}) because {why}. Give them again \
+        out.after.push(format!(
+            "warning: the board dropped the stored headers ({}) because {why}. Give them again \
              with --header or --header-file.",
             stored.join(", ")
         ));
     }
     if url.scheme() == "http" && (!new_names.is_empty() || (kept && !stored.is_empty())) {
-        out.push(
+        out.before.push(
             "warning: the endpoint is http://, so the headers are sent without encryption"
+                .to_string(),
+        );
+    }
+    // A stored CA is the only one the board trusts.
+    let moved = old.is_some_and(|old| old.host_str() != url.host_str());
+    if ca.is_none() && old_ca.is_some() && url.scheme() == "https" && moved {
+        out.after.push(
+            "warning: the stored CA certificate stays, and the board trusts no other. If the new \
+             server does not use it, remove it: run this command again with --no-ca."
                 .to_string(),
         );
     }
@@ -387,7 +403,8 @@ async fn set(request: &Request, client: &Client, args: &OtlpSetArgs, json: bool)
         None => args.no_ca.then_some(None),
     };
     let names: Vec<&str> = named.iter().map(|h| h.name).collect();
-    for warning in warnings(&before, &url, ca_change, &names, args.no_headers) {
+    let said = warnings(&before, &url, ca_change, &names, args.no_headers);
+    for warning in &said.before {
         eprintln!("{warning}");
     }
 
@@ -405,6 +422,9 @@ async fn set(request: &Request, client: &Client, args: &OtlpSetArgs, json: bool)
     let answer = call(request, client, Method::PUT, PATH, Some(&body), what)
         .await
         .map_err(|error| without_values(error, &values))?;
+    for warning in &said.after {
+        eprintln!("{warning}");
+    }
     if answer.get("enabled").and_then(Value::as_bool) != Some(true) {
         bail!(
             "{what}: the board stored the settings, but the export is not on. See `tpi otlp show`."
@@ -501,12 +521,22 @@ mod tests {
     }
 
     fn said(view: &Value, url: &str, ca: Option<Option<&str>>) -> String {
-        warnings(view, &Url::parse(url).unwrap(), ca, &[], false).join("\n")
+        let said = warnings(view, &Url::parse(url).unwrap(), ca, &[], false);
+        [said.before, said.after].concat().join("\n")
     }
 
     #[test]
     fn headers_are_dropped_with_another_server_or_ca_only() {
         let old = view("https://logs.example.com/v1/logs", Some("A"));
+        // Another host keeps the CA, which is said; the same host is not.
+        let moved = said(&old, "https://other.example.com/v1/logs", None);
+        assert!(moved.contains("--no-ca"), "{moved}");
+        for url in [
+            "https://logs.example.com:4318/v1/logs",
+            "http://other.example.com/v1/logs",
+        ] {
+            assert!(!said(&old, url, None).contains("--no-ca"), "{url}");
+        }
         // The port that the scheme implies is the same port.
         assert_eq!(
             said(&old, "https://logs.example.com:443/other?x=1", None),
@@ -522,13 +552,13 @@ mod tests {
             "https://logs.example.com:4318/v1/logs",
         ] {
             let said = said(&old, url, None);
-            assert!(said.contains("drops the stored headers"), "{url}: {said}");
+            assert!(said.contains("dropped the stored headers"), "{url}: {said}");
             // Dropped headers are not sent, so nothing is unencrypted.
             assert!(!said.contains("encryption"), "{said}");
         }
         for ca in [Some("B"), None] {
             let said = said(&old, "https://logs.example.com/", Some(ca));
-            assert!(said.contains("CA certificate changes"), "{said}");
+            assert!(said.contains("CA certificate changed"), "{said}");
         }
     }
 

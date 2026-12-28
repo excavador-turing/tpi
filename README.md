@@ -131,6 +131,8 @@ tpi otlp off                                    # the settings stay
 - Any `--header` or `--header-file` replaces all stored headers.
 - The board drops the stored headers when the scheme, host, port or CA changes.
   Give them again then. tpi says so.
+- A stored CA certificate stays when the address changes, and the board trusts
+  no other. `--no-ca` removes it. tpi warns when the host changes.
 - With `http://`, headers are not encrypted. tpi warns.
 - Do not put a secret in the URL. The board shows it.
 
