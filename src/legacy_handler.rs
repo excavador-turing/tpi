@@ -201,6 +201,15 @@ impl LegacyHandler {
             Commands::Hostname(args) => {
                 return fork_cmd::hostname_cmd(&self.request, &self.client, args, self.json).await
             }
+            Commands::Otlp(args) => {
+                return crate::otlp_cmd::otlp_cmd(
+                    &self.request,
+                    &self.client,
+                    args.cmd.as_ref(),
+                    self.json,
+                )
+                .await
+            }
             Commands::Network(args) => {
                 return match &args.cmd {
                     crate::cli::NetworkCmd::Switch(switch) => {
@@ -292,6 +301,7 @@ impl LegacyHandler {
             Commands::About
             | Commands::Health
             | Commands::Nodes
+            | Commands::Otlp(_)
             | Commands::Sdcard(_)
             | Commands::Thermal
             | Commands::Hostname(_)

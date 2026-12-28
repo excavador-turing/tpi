@@ -106,6 +106,34 @@ tpi tls acme off                       # the certificate in use stays
 - tpi does not read your CA's root. It accepts the new certificate through the
   pin: the one it remembered, or `--pin` the first time, as for any board.
 
+## Log export (OpenTelemetry)
+
+The board can send its log records, and the kernel's messages, to an
+OpenTelemetry collector or another receiver that speaks OTLP/HTTP. These
+commands need bmcd v2.60.0 or newer on the board.
+
+```shell
+tpi otlp show
+tpi otlp set http://192.0.2.10:4318/v1/logs
+tpi otlp set https://logs.example.com/v1/logs --ca root_ca.pem \
+  --header Authorization                        # asks, and hides what you type
+tpi otlp set https://logs.example.com/v1/logs \
+  --header-file "Authorization=$HOME/.config/otlp-token"   # or Authorization=- for stdin
+tpi otlp test                                   # exit 1 if it failed
+tpi otlp off                                    # the settings stay
+```
+
+- `set` turns the export on. Give the full URL, with its path.
+- What you do not mention stays. `--no-ca` and `--no-headers` remove.
+  `--no-kernel` leaves the kernel's messages out; `--kernel` sends them again.
+- No option takes a header value. A file with a value must be private to you
+  (`chmod 600`).
+- Any `--header` or `--header-file` replaces all stored headers.
+- The board drops the stored headers when the scheme, host, port or CA changes.
+  Give them again then. tpi says so.
+- With `http://`, headers are not encrypted. tpi warns.
+- Do not put a secret in the URL. The board shows it.
+
 ## SSH keys
 
 These commands manage who may log in as `root` on the BMC over SSH. They need
