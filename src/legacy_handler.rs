@@ -27,6 +27,7 @@ use platform_info::{PlatformInfo, PlatformInfoAPI, UNameAPI};
 use reqwest::multipart::Part;
 use reqwest::{Body, Client, ClientBuilder};
 use std::fmt::Write;
+use std::io::IsTerminal;
 use std::path::Path;
 use std::str::from_utf8;
 use std::sync::Arc;
@@ -67,17 +68,29 @@ impl LegacyHandler {
         // for the board. aws-lc does not. The certificate check installs it
         // again; the V1 client is built before that.
         let _ = rustls::crypto::ring::default_provider().install_default();
+        // `tpi password` sends passwords in bodies, which a 307 or 308 would
+        // post again to another address. The client serves this one command.
+        let redirects = if matches!(args.command, Some(Commands::Password(_))) {
+            reqwest::redirect::Policy::none()
+        } else {
+            reqwest::redirect::Policy::default()
+        };
         if version == ApiVersion::V1 {
             if args.pin.is_some() {
                 eprintln!("Warning: --pin (or TPI_PIN) has no effect over http, and nothing is remembered");
             }
             // The default header covers login and the v1 upload, which post
             // with the client directly and never see `Request::new`.
-            return Ok((Client::builder().user_agent(user_agent).build()?, None));
+            let client = Client::builder()
+                .user_agent(user_agent)
+                .redirect(redirects)
+                .build()?;
+            return Ok((client, None));
         }
 
         let builder = ClientBuilder::new()
             .user_agent(user_agent)
+            .redirect(redirects)
             .gzip(true)
             .http1_only()
             .https_only(true);
@@ -107,6 +120,14 @@ impl LegacyHandler {
     pub fn new(host: String, args: &Cli) -> anyhow::Result<Self> {
         let json = args.json;
         let version = args.api_version.expect("Missing API version");
+        // Before `resolve_password` reads stdin.
+        if let Some(Commands::Password(password)) = &args.command {
+            crate::cli::check_new_password_stdin(
+                password,
+                args.password_stdin,
+                std::io::stdin().is_terminal(),
+            )?;
+        }
         let creds = (args.user.clone(), crate::cli::resolve_password(args)?);
         let user_agent = PlatformInfo::new()
             .map(|nfo| {
@@ -206,6 +227,9 @@ impl LegacyHandler {
                 return fork_cmd::ssh_key_cmd(&self.request, &self.client, &args.cmd, self.json)
                     .await
             }
+            Commands::Password(args) => {
+                return fork_cmd::password_cmd(&self.request, &self.client, args, self.json).await
+            }
             Commands::Ntp(args) => {
                 return fork_cmd::ntp_cmd(&self.request, &self.client, args.cmd.as_ref(), self.json)
                     .await
@@ -275,6 +299,7 @@ impl LegacyHandler {
             | Commands::Config(_)
             | Commands::Tls(_)
             | Commands::SshKey(_)
+            | Commands::Password(_)
             | Commands::Network(_) => {
                 unreachable!("handled by the fork dispatch above")
             }

@@ -120,6 +120,49 @@ tpi ssh-key remove SHA256:...           # asks first; --yes does not
 `add` takes one public key. A private key is refused before anything is sent.
 With `--json`, `remove` needs `--yes`.
 
+## Password
+
+`tpi password` changes the password of the board's account: `root`, or the one
+named with `--user`. It needs firmware v2.28.0 or later.
+
+```shell
+tpi password                                     # asks, and hides what you type
+tpi --password-file ~/.config/tpi-password password \
+  --new-password-file ~/.config/tpi-password.new
+# the new one from a pipe, the current one from a file
+printf '%s\n' "$NEW" | tpi --password-file ~/.config/tpi-password password \
+  --new-password-stdin
+```
+
+The new password has at least 12 characters and no newline, carriage return,
+colon or NUL. No option or variable takes it: type it, or give a file that is
+private to you (`chmod 600`), or pipe it in. `--new-password-stdin` does not
+read from a terminal and cannot be combined with `--password-stdin`. With
+`--json`, or when stdin is not a terminal, nothing is asked: the current
+password is then given as for a login, and the new one with a file or a pipe.
+
+tpi always logs in with the current password, not with a saved token, so a
+wrong one is noticed before the new one is sent. After the change the board
+signs out every session, tpi deletes its saved token, and the next command has
+to log in again. If there is no answer to the change, or an answer such as a
+server error or a redirect, the password may have been changed; tpi does not
+send it again.
+
+Both commands work over several boards in a loop. Each board gives its own
+result, so read every one: a failure on one says nothing about the others.
+
+```shell
+for host in board-a board-b; do
+  tpi --host "$host" ssh-key add ~/.ssh/id_ed25519.pub
+done
+
+for host in board-a board-b; do
+  echo "$host"
+  tpi --host "$host" --password-file ~/.config/tpi-password password \
+    --new-password-file ~/.config/tpi-password.new
+done
+```
+
 ## Installation
 
 `tpi` is built and released by this fork. Its releases are at

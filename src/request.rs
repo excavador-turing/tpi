@@ -41,6 +41,12 @@ pub struct Request {
     /// rest of the process. It is not written to the token cache, and a token
     /// already in that cache is not copied here.
     bearer: Arc<Mutex<Option<String>>>,
+    /// The account and password a login uses instead of prompting, when the
+    /// command already holds them (`tpi password`). The cached token is then
+    /// not used.
+    login_with: Option<(String, String)>,
+    /// A 401 to this request is the answer: it is not logged in and sent again.
+    once: bool,
     inner: reqwest::Request,
     multipart: Option<Form>,
 }
@@ -65,9 +71,39 @@ impl Request {
             allow_cleartext: false,
             skip_token_cache: false,
             bearer: Arc::new(Mutex::new(None)),
+            login_with: None,
+            once: false,
             inner,
             multipart: None,
         })
+    }
+
+    /// The user name and password given for the login, if any.
+    pub fn given_credentials(&self) -> (Option<&str>, Option<&str>) {
+        (self.creds.0.as_deref(), self.creds.1.as_deref())
+    }
+
+    /// Log in as `user` with `password` before the first request, in every
+    /// build, and use neither the saved token nor the local one. The token of
+    /// this login is kept for this run and not written down.
+    pub fn login_as(&mut self, user: &str, password: &str) {
+        self.login_with = Some((user.to_owned(), password.to_owned()));
+    }
+
+    /// Send this request one time: a 401 comes back as it is.
+    pub fn send_once(&mut self) {
+        self.once = true;
+    }
+
+    /// Refuse plain HTTP, as a login does, before a password is asked for.
+    pub fn check_cleartext(&self) -> Result<()> {
+        cleartext_login_gate(self.ver, self.allow_cleartext)
+    }
+
+    /// Delete the saved login token of this host, also on an unverified run:
+    /// removing it sends nothing anywhere.
+    pub fn forget_token(&self) {
+        delete_cached_token(&self.host, self.ver, false);
     }
 
     /// The operator passed `--allow-cleartext-auth` and accepts a v1 login.
@@ -98,6 +134,8 @@ impl Request {
             allow_cleartext: self.allow_cleartext,
             skip_token_cache: self.skip_token_cache,
             bearer: Arc::clone(&self.bearer),
+            login_with: self.login_with.clone(),
+            once: false,
             inner,
             multipart: None,
         }
@@ -157,7 +195,7 @@ impl Request {
     }
 
     pub async fn send(mut self, client: Client) -> Result<Response> {
-        let mut authenticated = cfg!(not(feature = "localhost"));
+        let mut authenticated = cfg!(not(feature = "localhost")) || self.login_with.is_some();
         let mut local_token = local_token_for(
             cfg!(feature = "localhost") && !authenticated,
             &self.host,
@@ -199,6 +237,7 @@ impl Request {
             if retry_as_get(resp.status(), as_post, fell_back_to_get) {
                 fell_back_to_get = true;
             } else if resp.status() == StatusCode::UNAUTHORIZED
+                && !self.once
                 && retry_after_unauthorized(retried_unauthorized, body_spent)
             {
                 delete_cached_token(&self.host, self.ver, self.skip_token_cache);
@@ -227,17 +266,22 @@ impl Request {
         // Credentials skip the cache. Otherwise try the file, then prompt.
         // A token is never read for plain HTTP: the cache is per https host,
         // and an http request must not present it. While verification is off
-        // the cache is not read either.
-        if self.creds.0.is_none() && self.creds.1.is_none() {
+        // the cache is not read either. Nor with `login_as`: its password has
+        // to be checked, and the saved token may be another account's.
+        if self.login_with.is_none() && self.creds.0.is_none() && self.creds.1.is_none() {
             if let Some(token) = read_cached_token(&self.host, self.ver, self.skip_token_cache) {
                 return Ok(token);
             }
         }
 
+        let creds = match &self.login_with {
+            Some((user, password)) => (Some(user.clone()), Some(password.clone())),
+            None => self.creds.clone(),
+        };
         let token = request_token(
             &self.host,
             self.ver,
-            &self.creds,
+            &creds,
             client,
             self.allow_cleartext,
             self.skip_token_cache,
@@ -247,10 +291,16 @@ impl Request {
         Ok(token)
     }
 
+    /// Whether a login is kept in memory for the next request of this run.
+    fn keeps_bearer(&self) -> bool {
+        self.skip_token_cache || self.login_with.is_some()
+    }
+
     /// `None` on a verified run, which still uses the token cache, and until
-    /// this process has logged in while verification is off.
+    /// this process has logged in while verification is off or with
+    /// [`Self::login_as`].
     fn session_bearer(&self) -> Option<String> {
-        if !self.skip_token_cache {
+        if !self.keeps_bearer() {
             return None;
         }
         self.bearer
@@ -260,14 +310,14 @@ impl Request {
     }
 
     fn remember_session_bearer(&self, token: &str) {
-        if !self.skip_token_cache {
+        if !self.keeps_bearer() {
             return;
         }
         *self.bearer.lock().unwrap_or_else(|err| err.into_inner()) = Some(token.to_owned());
     }
 
     fn clear_session_bearer(&self) {
-        if !self.skip_token_cache {
+        if !self.keeps_bearer() {
             return;
         }
         *self.bearer.lock().unwrap_or_else(|err| err.into_inner()) = None;
@@ -294,6 +344,8 @@ impl Request {
             allow_cleartext: self.allow_cleartext,
             skip_token_cache: self.skip_token_cache,
             bearer: Arc::clone(&self.bearer),
+            login_with: self.login_with.clone(),
+            once: self.once,
             inner,
             multipart: None,
         }
@@ -494,8 +546,24 @@ async fn request_token(
                 .await
                 .unwrap_or("could not authenticate".to_string())
         ),
+        StatusCode::TOO_MANY_REQUESTS => bail!(
+            "too many failed logins; try again {}",
+            retry_after(resp.headers())
+        ),
         x => bail!("Unexpected status code {x}"),
     }
+}
+
+/// When a 429 allows the next try, from its `Retry-After` in seconds.
+pub(crate) fn retry_after(headers: &reqwest::header::HeaderMap) -> String {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map_or_else(
+            || "later".to_string(),
+            |seconds| format!("in {seconds} seconds"),
+        )
 }
 
 /// `-a v1` posts `{username, password}` to `http`. Refuse unless the
@@ -705,6 +773,20 @@ mod tests {
         }
         let file = token_file(host, ApiVersion::V1_1).unwrap();
         assert_eq!(fs::read_to_string(file).unwrap(), "saved");
+
+        // `login_as` logs in and never takes the saved token. Nothing listens
+        // on port 1, so the login fails instead of answering "saved".
+        let host = "127.0.0.1:1";
+        cache_token(host, ApiVersion::V1_1, "saved", false).unwrap();
+        let mut request =
+            Request::new(host.into(), ApiVersion::V1_1, (None, None), "test").unwrap();
+        let token = runtime.block_on(request.get_bearer_token(&client));
+        assert_eq!(token.unwrap(), "saved");
+        request.login_as("root", "password");
+        let error = runtime
+            .block_on(request.get_bearer_token(&client))
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("/authenticate"), "{error:#}");
     }
 
     #[test]
