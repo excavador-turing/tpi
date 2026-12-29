@@ -45,7 +45,7 @@ const POLL: Duration = Duration::from_secs(2);
 const MAX_EAB_KEY_BYTES: usize = 16 * 1024;
 
 /// The CA's root, read and looked at before anything is sent.
-fn read_ca(file: &Path) -> Result<String> {
+pub(crate) fn read_ca(file: &Path) -> Result<String> {
     let name = file.display();
     let text = std::fs::read_to_string(file).with_context(|| format!("reading {name}"))?;
     if text.contains("PRIVATE KEY") {

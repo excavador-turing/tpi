@@ -183,6 +183,9 @@ pub enum Commands {
     #[command(arg_required_else_help = true)]
     Config(ConfigArgs),
 
+    /// Export of the board's log records over OpenTelemetry (OTLP/HTTP)
+    Otlp(OtlpArgs),
+
     /// The certificate this board serves over HTTPS
     #[command(arg_required_else_help = true)]
     Tls(TlsArgs),
@@ -849,6 +852,85 @@ pub struct TlsInstallArgs {
     /// Read and sent; never printed, and never written to the board's log.
     #[arg(long, value_name = "FILE")]
     pub key: PathBuf,
+}
+
+#[derive(Args, Clone)]
+pub struct OtlpArgs {
+    #[command(subcommand)]
+    pub cmd: Option<OtlpCmd>,
+}
+
+#[derive(Subcommand, Clone)]
+pub enum OtlpCmd {
+    /// On or off, the settings, and what was sent
+    Show,
+
+    /// Send the log records to a server, and turn the export on
+    ///
+    /// The records go over OTLP/HTTP to an OpenTelemetry collector or another
+    /// receiver. What is not mentioned stays as the board has it, except that
+    /// the board drops the stored headers when the scheme, host, port or CA
+    /// changes. Giving any header replaces all of them.
+    ///
+    /// Header values are secrets. No option takes one: `--header` asks for it,
+    /// `--header-file` reads it.
+    #[command(arg_required_else_help = true)]
+    Set(OtlpSetArgs),
+
+    /// Turn the export off. The settings stay.
+    Off,
+
+    /// Send one test record now, with the stored settings
+    ///
+    /// Works while the export is off. Exits 1 when the server did not take
+    /// the record.
+    Test,
+}
+
+#[derive(Args, Clone)]
+pub struct OtlpSetArgs {
+    /// The full http or https URL for log records, with its path, as in
+    /// `http://collector.example.com:4318/v1/logs`. Not for secrets: the
+    /// board shows it and keeps it in its settings backup.
+    #[arg(value_name = "URL")]
+    pub url: String,
+
+    /// The CA certificate, PEM, that the server's certificate is checked
+    /// against, and nothing else. Without one, the board's own roots.
+    #[arg(long, value_name = "FILE", conflicts_with = "no_ca")]
+    pub ca: Option<PathBuf>,
+
+    /// Remove the stored CA certificate
+    #[arg(long)]
+    pub no_ca: bool,
+
+    /// Send this header with every request; its value is asked for and not
+    /// shown. Repeat for more.
+    #[arg(long, value_name = "NAME")]
+    pub header: Vec<String>,
+
+    /// Send header NAME with the value in the file PATH, or on stdin for `-`.
+    /// The file must be private to you (chmod 600). One trailing newline is
+    /// not part of the value. Repeat for more.
+    #[arg(long, value_name = "NAME=PATH")]
+    pub header_file: Vec<String>,
+
+    /// Remove the stored headers
+    #[arg(long, conflicts_with_all = ["header", "header_file"])]
+    pub no_headers: bool,
+
+    /// Send the kernel's messages too (so at first)
+    #[arg(long, conflicts_with = "no_kernel")]
+    pub kernel: bool,
+
+    /// Do not send the kernel's messages
+    #[arg(long)]
+    pub no_kernel: bool,
+
+    /// Only here so that a header value typed by mistake is refused without
+    /// clap repeating it.
+    #[arg(hide = true)]
+    pub extra: Vec<String>,
 }
 
 #[derive(Args, Clone)]
