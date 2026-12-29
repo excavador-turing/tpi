@@ -28,6 +28,7 @@ mod cli;
 mod fork;
 mod fork_cmd;
 mod legacy_handler;
+mod otlp_cmd;
 mod prompt;
 mod request;
 mod sanitize;
