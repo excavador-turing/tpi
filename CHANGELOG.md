@@ -15,6 +15,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [v3.7.0] — 2026-12-30
+
 ### Added
 
 - **`tpi syslog show` and `tpi syslog set`** read and change the collector
