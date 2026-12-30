@@ -194,6 +194,9 @@ pub enum Commands {
     #[command(arg_required_else_help = true)]
     SshKey(SshKeyArgs),
 
+    /// The collector that receives the BMC's system log
+    Syslog(SyslogArgs),
+
     /// Change the password of the board's account: `--user`, else root.
     ///
     /// The new password is asked for twice, or read with
@@ -978,6 +981,81 @@ pub enum SshKeyCmd {
 }
 
 #[derive(Args, Clone)]
+pub struct SyslogArgs {
+    #[command(subcommand)]
+    pub cmd: Option<SyslogCmd>,
+}
+
+#[derive(Subcommand, Clone)]
+pub enum SyslogCmd {
+    /// Whether the board sends its system log to a collector, and where
+    ///
+    /// Traffic to the collector is plaintext, for UDP and TCP. A name typed
+    /// at a failed login is logged. With UDP, boot lines can be lost.
+    Show,
+    /// Turn the collector on or off
+    ///
+    /// `--enable` needs `--collector`. An omitted `--collector-port` is 514;
+    /// an omitted `--protocol` is `udp`. `--disable` stops sending and keeps
+    /// the last host, port and protocol.
+    ///
+    /// `--host` and `--port` already name the board tpi talks to, so the
+    /// collector uses `--collector` and `--collector-port`.
+    ///
+    /// Traffic to the collector is plaintext, for UDP and TCP. A name typed
+    /// at a failed login is logged. With UDP, boot lines can be lost.
+    Set(SyslogSetArgs),
+}
+
+#[derive(Args, Clone)]
+pub struct SyslogSetArgs {
+    /// Send the system log to the collector
+    #[arg(long, required_unless_present = "disable", conflicts_with = "disable")]
+    pub enable: bool,
+    /// Stop sending. The last host, port and protocol stay.
+    #[arg(long, required_unless_present = "enable", conflicts_with = "enable")]
+    pub disable: bool,
+    /// Hostname, IPv4 address, or IPv6 address in brackets of the collector
+    ///
+    /// Named `--collector` because `--host` is already the board tpi talks to.
+    #[arg(
+        long,
+        value_name = "HOST",
+        required_if_eq("enable", "true"),
+        conflicts_with = "disable"
+    )]
+    pub collector: Option<String>,
+    /// Port on the collector. Defaults to 514.
+    ///
+    /// Named `--collector-port` because `--port` is already the board's port.
+    #[arg(
+        long,
+        value_name = "PORT",
+        value_parser = clap::value_parser!(u16).range(1..),
+        conflicts_with = "disable"
+    )]
+    pub collector_port: Option<u16>,
+    /// udp or tcp. Defaults to udp.
+    #[arg(long, value_enum, value_name = "PROTOCOL", conflicts_with = "disable")]
+    pub protocol: Option<SyslogProtocol>,
+}
+
+#[derive(ValueEnum, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SyslogProtocol {
+    Udp,
+    Tcp,
+}
+
+impl SyslogProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SyslogProtocol::Udp => "udp",
+            SyslogProtocol::Tcp => "tcp",
+        }
+    }
+}
+
+#[derive(Args, Clone)]
 pub struct NtpArgs {
     #[command(subcommand)]
     pub cmd: Option<NtpCmd>,
@@ -1262,6 +1340,54 @@ mod password_source {
             flat.contains("One trailing newline is not part of the password"),
             "{help}"
         );
+    }
+
+    #[test]
+    fn syslog_help_states_the_accepted_limits() {
+        let mut command = Cli::command();
+        let syslog = command.find_subcommand_mut("syslog").unwrap();
+        let show = syslog
+            .find_subcommand_mut("show")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        let set = syslog
+            .find_subcommand_mut("set")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        for help in [&show, &set] {
+            let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(flat.contains("plaintext"), "{help}");
+            assert!(flat.contains("typed"), "{help}");
+            assert!(flat.contains("boot lines"), "{help}");
+            assert!(flat.contains("UDP"), "{help}");
+        }
+    }
+
+    #[test]
+    fn syslog_set_enable_needs_a_host() {
+        match Cli::try_parse_from(["tpi", "syslog", "set", "--enable"]) {
+            Err(error) => assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument
+            ),
+            Ok(_) => panic!("--enable without --collector must be refused"),
+        }
+        Cli::try_parse_from([
+            "tpi",
+            "syslog",
+            "set",
+            "--enable",
+            "--collector",
+            "logs.example",
+            "--collector-port",
+            "1514",
+            "--protocol",
+            "tcp",
+        ])
+        .unwrap();
+        Cli::try_parse_from(["tpi", "syslog", "set", "--disable"]).unwrap();
     }
 
     #[test]
